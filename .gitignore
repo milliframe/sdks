@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.egg-info/
+.venv/
+python/dist/
+
+# Node
+node_modules/
+typescript/dist/
+*.tgz
+
+# OS
+.DS_Store
+
+# Env
+.env
+.env.*
+!.env.example

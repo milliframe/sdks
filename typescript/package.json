@@ -1,0 +1,48 @@
+{
+	"name": "milliframe",
+	"version": "0.0.1",
+	"description": "Client for the Milliframe API. The API is not open yet: this release reports its status.",
+	"license": "Apache-2.0",
+	"homepage": "https://milliframe.com",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/milliframe/sdks.git",
+		"directory": "typescript"
+	},
+	"bugs": {
+		"url": "https://github.com/milliframe/sdks/issues"
+	},
+	"keywords": [
+		"milliframe",
+		"api",
+		"client",
+		"video",
+		"onnx",
+		"webgpu",
+		"computer-vision",
+		"redaction"
+	],
+	"type": "module",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		}
+	},
+	"types": "./dist/index.d.ts",
+	"files": [
+		"dist"
+	],
+	"sideEffects": false,
+	"engines": {
+		"node": ">=18"
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.json",
+		"test": "npm run build && node --test \"test/*.test.mjs\"",
+		"prepublishOnly": "npm test"
+	},
+	"devDependencies": {
+		"typescript": "^6.0.3"
+	}
+}
