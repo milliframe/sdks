@@ -26,7 +26,7 @@ When the API opens, both SDKs share one interface across free local `Apache-2.0`
   # client = Client(base_url="http://localhost:8080") # Switch to self-hosted --network=none Pro
   result = client.analyze(file="clip.mp4", model="pii-video", output="both")
   ```
-- **Single or stacked models, version pinning & selectable outputs:** Pass `model="pii-video"` (or pin a release with `model="pii-video@2027.01"`), or run multiple models on one pass with `models=["pii-video", "hands-3d-60hz"]`. Choose `output="media"|"json"|"both"` with signed chain-of-custody receipts.
+- **Single or stacked models, version pinning & selectable outputs:** Pass `model="pii-video"` (or pin a release with `model="pii-video@2027.01"`), or run multiple models on one pass with `models=["pii-video", "hand-pose-3d"]`. Choose `output="media"|"json"|"both"`. Self-hosted `--network=none` runs return a SHA-256 custody digest; the hosted Cloud API returns a signed receipt.
 - **Browser & offline local execution:** The JavaScript/TypeScript package runs supported models directly in Chrome, Safari, and Firefox with zero media uploads, alongside Node 18+ server support.
 
 ## Custom training & private fine-tuning
