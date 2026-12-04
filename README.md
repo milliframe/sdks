@@ -2,32 +2,99 @@
 
 Official `Apache-2.0` Python (`milliframe` on PyPI) and JavaScript/TypeScript (`milliframe` on npm) clients for [Milliframe](https://milliframe.com): compact specialist models for video, audio, image, and document analysis behind one API.
 
-**The API is not open yet.** Release `0.0.1` checks whether the API is open (`status()`). When the API opens, these packages become the full clients, with public workflow adapters living under `integrations/`.
+Both packages ship with **zero core runtime dependencies** and share one interface across:
+
+- **Hosted Cloud API** (`https://api.milliframe.com`) — **100% Zero Training on Customer Uploads** (never trains on your files, free or paid), direct-to-storage presigned uploads, async batch jobs, signed webhooks, and verifiable custody receipts.
+- **Self-hosted `--network=none` containers** — runs on your own servers with zero outbound internet access via `Client.from_local_server(...)` / `MilliframeClient.fromLocalServer(...)`.
+- **Local `Nano` & browser WebAssembly** — pluggable local Python execution (`milliframe[local]` optional extras or local CLI) and zero-upload browser execution (`milliframe/browser` WebAssembly, SHA-256 verified OPFS cache, and Web Worker RPC).
 
 ```text
-python/        Python package (`milliframe` on PyPI)
-typescript/    JavaScript/TypeScript package (`milliframe` on npm)
-integrations/  Public workflow adapters (added when the API opens)
+python/        Python package (`milliframe` on PyPI, 0.1.0, zero core deps)
+typescript/    JavaScript/TypeScript package (`milliframe` on npm, 0.1.0, ESM + CJS, zero core deps)
 ```
 
-## Current release (`0.0.1`)
+## Python quickstart (`0.1.0`)
 
-`status()` makes one `GET` request to `https://api.milliframe.com/v1/status` and returns the status string, message, and whether the API is open. It needs no API key, has zero runtime dependencies, and sends nothing beyond the request itself. If the API cannot be reached or returns anything other than a valid status payload, it raises or rejects with `MilliframeError`.
+```sh
+pip install milliframe
+# Optional local Nano helpers:
+# pip install "milliframe[local]"
+```
 
-## Planned client interface
+```python
+import milliframe
+from milliframe import Client, verify_custody_digest, verify_webhook_headers
 
-When the API opens, both SDKs share one interface across free local `Apache-2.0` `Nano`, browser execution, hosted Cloud API (**100% Zero Training on Customer Uploads** — never trains on your files, free or paid), and self-hosted `--network=none` containers:
+# 1. Check API availability (no key required)
+state = milliframe.status()
+print(state.status, state.open)
 
-- **One-line upgrade from free `Nano` to `Pro`:** Identical call signature and response structure when switching from local `Nano` to hosted Cloud or self-hosted `--network=none` deployments:
-  ```python
-  from milliframe import Client
+# 2. Hosted Cloud batch job (uploads via presigned PUT -> POST /v1/analyze -> poll)
+cloud = Client(api_key="YOUR_API_KEY")  # or set MILLIFRAME_API_KEY
+job = cloud.analyze(
+    file="clip.mp4",
+    models=["pii-video@2027.01", "pii-audio"],
+    output="both",
+    model_options={"pii-video": {"blur_style": "pixelate"}},
+    wait=True,
+)
+redacted_path = cloud.download_output(job, destination="redacted.mp4")
 
-  client = Client(runtime="local_nano")               # Free Apache-2.0 baseline
-  # client = Client(base_url="http://localhost:8080") # Switch to self-hosted --network=none Pro
-  result = client.analyze(file="clip.mp4", model="pii-video", output="both")
-  ```
-- **Single or stacked models, version pinning & selectable outputs:** Pass `model="pii-video"` (or pin a release with `model="pii-video@2027.01"`), or run multiple models on one pass with `models=["pii-video", "hand-pose-3d"]`. Choose `output="media"|"json"|"both"`. Self-hosted `--network=none` runs return a SHA-256 custody digest; the hosted Cloud API returns a signed receipt.
-- **Browser & offline local execution:** The JavaScript/TypeScript package runs supported models directly in Chrome, Safari, and Firefox with zero media uploads, alongside Node 18+ server support.
+# 3. Switch in one line to a self-hosted --network=none container
+local = Client.from_local_server("http://127.0.0.1:8080")
+event = local.analyze(file="invoice.pdf", model="doc-forensics")
+
+# 4. Verify custody digests offline (pure stdlib SHA-256)
+check = verify_custody_digest(event, input_file="invoice.pdf")
+assert check.ok
+```
+
+## JavaScript / TypeScript quickstart (`0.1.0`)
+
+Works in Node 18+ (ESM and CommonJS) and modern browsers with zero runtime dependencies:
+
+```sh
+npm install milliframe
+```
+
+```ts
+import { MilliframeClient, status, verifyCustodyDigest, verifyWebhookHeaders } from 'milliframe';
+
+// 1. Check API availability (no key required)
+const state = await status();
+console.log(state.status, state.open);
+
+// 2. Hosted Cloud batch job
+const cloud = new MilliframeClient({ apiKey: process.env.MILLIFRAME_API_KEY });
+const job = await cloud.analyze({
+	data: new Uint8Array(videoBytes),
+	filename: 'clip.mp4',
+	model: 'pii-video@2027.01',
+	output: 'both',
+	wait: true
+});
+const redactedBytes = await cloud.downloadOutput(job);
+
+// 3. Switch in one line to a self-hosted --network=none container
+const local = MilliframeClient.fromLocalServer('http://127.0.0.1:8080');
+const event = await local.analyze({
+	data: new Uint8Array(pdfBytes),
+	filename: 'invoice.pdf',
+	model: 'doc-forensics'
+});
+
+// 4. Verify custody digests offline (native SubtleCrypto SHA-256)
+const check = await verifyCustodyDigest(event, { inputBytes: new Uint8Array(pdfBytes) });
+console.log(check.ok);
+```
+
+For zero-upload client-side execution in browsers, import `milliframe/browser` (`WasmRuntime`, `OpfsModelCache`, `BrowserRedactorWorker`, `detectBrowserCapabilities`).
+
+## Key capabilities
+
+- **Single or stacked models & CalVer pinning:** Pass `model="pii-video"` (or pin a release with `model="pii-video@2027.01"`) or stack models in one pass with `models=["pii-video", "pii-audio"]`. Choose `output="media"|"json"|"both"` and `mode="enforce"|"shadow"`.
+- **Typed error hierarchy:** Dedicated subclasses (`AuthenticationError`, `PaymentRequiredError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `ValidationError`, `RateLimitError`, `ApiError`, `JobTimeoutError`, `LocalRuntimeError`) all inheriting from `MilliframeError`.
+- **Chain-of-custody & webhook verification:** Pure-stdlib Python and WebCrypto TypeScript helpers validate canonical SHA-256 custody digests (`verify_custody_digest` / `verifyCustodyDigest`) and `X-Milliframe-Signature` HMAC webhooks (`verify_webhook_signature` / `verifyWebhookSignature`).
 
 ## Custom training & private fine-tuning
 
@@ -35,13 +102,13 @@ Need custom classes, domain adaptation, or a bespoke model trained on your own d
 
 ## Test and verify
 
-Run all checks from the repository root:
+Run all verification gates from the repository root:
 
 ```sh
 make check
 ```
 
-Or run each package directly:
+Or test each package directly:
 
 ```sh
 cd python
@@ -55,8 +122,8 @@ npm test
 npm pack --dry-run
 ```
 
-Tests run against a local loopback server and never call the live API. To test against another server, pass `base_url` (Python) or `baseUrl` (TypeScript).
+Tests run exclusively against local loopback servers and mock bindings and never call the live internet.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). Each package also includes a copy of the license.
+Licensed under the [Apache License, Version 2.0](LICENSE). Each package includes an identical copy of the license.

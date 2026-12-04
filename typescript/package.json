@@ -1,7 +1,7 @@
 {
 	"name": "milliframe",
-	"version": "0.0.1",
-	"description": "Client for the Milliframe API. The API is not open yet: this release reports its status.",
+	"version": "0.1.0",
+	"description": "Official Apache-2.0 JavaScript and TypeScript client for Milliframe Cloud API, self-hosted containers, and browser WebAssembly packs.",
 	"license": "Apache-2.0",
 	"homepage": "https://milliframe.com",
 	"repository": {
@@ -17,28 +17,51 @@
 		"api",
 		"client",
 		"video",
+		"document",
+		"wasm",
 		"onnx",
 		"webgpu",
 		"computer-vision",
 		"redaction"
 	],
 	"type": "module",
+	"main": "./dist/cjs/index.js",
+	"module": "./dist/index.js",
+	"types": "./dist/index.d.ts",
 	"exports": {
 		".": {
-			"types": "./dist/index.d.ts",
-			"default": "./dist/index.js"
+			"import": {
+				"types": "./dist/index.d.ts",
+				"default": "./dist/index.js"
+			},
+			"require": {
+				"types": "./dist/cjs/index.d.ts",
+				"default": "./dist/cjs/index.js"
+			}
+		},
+		"./browser": {
+			"import": {
+				"types": "./dist/browser/index.d.ts",
+				"default": "./dist/browser/index.js"
+			},
+			"require": {
+				"types": "./dist/cjs/browser/index.d.ts",
+				"default": "./dist/cjs/browser/index.js"
+			}
 		}
 	},
-	"types": "./dist/index.d.ts",
 	"files": [
-		"dist"
+		"dist",
+		"README.md",
+		"LICENSE"
 	],
 	"sideEffects": false,
 	"engines": {
 		"node": ">=18"
 	},
 	"scripts": {
-		"build": "tsc -p tsconfig.json",
+		"clean": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\"",
+		"build": "npm run clean && tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node --input-type=module -e \"import { writeFileSync } from 'node:fs'; writeFileSync('dist/cjs/package.json', JSON.stringify({ type: 'commonjs' }, null, '\\t') + '\\n');\"",
 		"test": "npm run build && node --test \"test/*.test.mjs\"",
 		"prepublishOnly": "npm test"
 	},

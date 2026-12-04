@@ -4,21 +4,33 @@ build-backend = "hatchling.build"
 
 [project]
 name = "milliframe"
-version = "0.0.1"
-description = "Client for the Milliframe API. The API is not open yet: this release reports its status."
+version = "0.1.0"
+description = "Official Apache-2.0 Python client for Milliframe Cloud API, self-hosted containers, and local Nano runtimes."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Milliframe" }]
-keywords = ["milliframe", "api", "client", "video", "onnx", "computer-vision", "redaction"]
+keywords = ["milliframe", "api", "client", "video", "document", "onnx", "computer-vision", "redaction"]
 classifiers = [
-	"Development Status :: 1 - Planning",
+	"Development Status :: 3 - Alpha",
 	"Intended Audience :: Developers",
 	"Programming Language :: Python :: 3",
+	"Programming Language :: Python :: 3.9",
+	"Programming Language :: Python :: 3.10",
+	"Programming Language :: Python :: 3.11",
+	"Programming Language :: Python :: 3.12",
+	"Programming Language :: Python :: 3.13",
 	"Typing :: Typed",
 ]
 dependencies = []
+
+[project.optional-dependencies]
+local = [
+	"onnxruntime>=1.19",
+	"numpy>=1.26",
+	"pillow>=10.0",
+]
 
 [project.urls]
 Homepage = "https://milliframe.com"
