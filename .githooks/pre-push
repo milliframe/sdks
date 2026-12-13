@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+# Every gate of this repository before a push (`git config core.hooksPath .githooks`): the same `make audit` anyone
+# can run on a clean checkout.
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+make -f Makefile audit

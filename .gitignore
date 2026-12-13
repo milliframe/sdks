@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[co]
+*.egg-info/
+.venv/
+python/dist/
+
+# Node
+node_modules/
+typescript/dist/
+integrations/agent-frameworks/vercel-ai-sdk/dist/
+*.tgz
+
+# Reports of local runs (never part of the public tree)
+/out/
+
+# OS
+.DS_Store
+
+# Env
+.env
+.env.*
+!.env.example
