@@ -1,6 +1,6 @@
 // Compile-time checks (test/types.test.mjs runs tsc over this file): the client's runtime decides what analyze()
 // is typed as, with no cast, so the README's blocks compile under `strict` as written.
-import { MilliframeClient, acceptQuote, type Accept, type Analysis, type AnalyzeOptions, type BatchJob, type DocForensicsOptions, type InferenceEvent, type ModelOptionsMap } from '../../dist/index.js';
+import { MilliframeClient, PaymentRequiredError, type Analysis, type AnalyzeOptions, type BatchJob, type DocForensicsOptions, type Funding, type InferenceEvent, type ModelOptionsMap, type Reserved, type Unit } from '../../dist/index.js';
 
 export async function cloudJob(): Promise<BatchJob> {
 	const cloud = new MilliframeClient({ apiKey: 'mf_key' });
@@ -84,11 +84,27 @@ export function docForensicsOptions(): ModelOptionsMap {
 	return { 'doc-forensics': asked };
 }
 
-export async function quotedJob(): Promise<BatchJob> {
+export async function unitsNotMoney(): Promise<BatchJob> {
 	const client = new MilliframeClient({ apiKey: 'mf_key' });
-	const quote = await client.createQuote({ requestId: 'clip-0001-quote', mediaKind: 'video', model: 'pii-video@2026.12', durationSec: 720 });
-	const accept: Accept = acceptQuote(quote, { consent: true, ceilingUsd: quote.max_hold_usd });
-	// @ts-expect-error consent is given in so many words: false is no consent
-	acceptQuote(quote, { consent: false, ceilingUsd: 1 });
-	return client.analyze({ data: new Uint8Array([1]), filename: 'clip.mp4', model: 'pii-video@2026.12', accept, wait: true });
+	const job = await client.createJob({ sourceUri: 'r2://scratch/org/clip.mp4', model: 'pii-video@2026.12', maxDurationSec: 720 });
+	const funding: Funding | undefined = job.funding;
+	const reserved: Reserved | undefined = job.reserved;
+	const minutes: number | undefined = reserved?.unit === 'minute' ? reserved.units : undefined;
+	void funding;
+	void minutes;
+	// @ts-expect-error a job is never agreed to at a price: there is no accept to send
+	await client.createJob({ sourceUri: 'r2://scratch/org/clip.mp4', model: 'pii-video', accept: { quote_id: 'quo_1', consent: true, ceiling_usd: 1 } });
+	try {
+		return await client.analyze({ data: new Uint8Array([1]), filename: 'clip.mp4', model: 'pii-video@2026.12', wait: true });
+	} catch (err) {
+		if (err instanceof PaymentRequiredError) {
+			const unit: Unit | undefined = err.unit;
+			const short: number | undefined = err.needed !== undefined ? err.needed - (err.planLeft ?? 0) - (err.packsLeft ?? 0) : undefined;
+			const renews: string | undefined = err.resetsOn;
+			void unit;
+			void short;
+			void renews;
+		}
+		throw err;
+	}
 }

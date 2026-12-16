@@ -1,5 +1,7 @@
 /** Typed error hierarchy for the Milliframe JavaScript/TypeScript SDK. */
 
+import type { Unit } from './types.js';
+
 export interface ApiErrorOptions {
 	cause?: unknown;
 	statusCode?: number;
@@ -44,11 +46,40 @@ export class AuthenticationError extends ApiError {
 	}
 }
 
-/** Raised on HTTP 402 when available credit or billing status blocks a job. */
+function finiteNumber(value: unknown): number | undefined {
+	return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Raised on HTTP 402: what pays for hosted jobs cannot cover this one, so it was not queued and nothing was reserved.
+ * Nothing is charged per job: a job draws on minutes of media (video, audio) or scans that a plan includes each month
+ * or that unit packs hold.
+ *
+ * `code` says which fell short: `'allowance_exhausted'`, the plan's month and the unit packs together;
+ * `'units_exhausted'`, the unit packs of an account with no plan. The members say by how much, each `undefined` where
+ * the answer does not state it. A shorter `maxDurationSec`, another pack or the plan's next month lets the job run.
+ */
 export class PaymentRequiredError extends ApiError {
+	/** What the job is counted in: `'media_minutes'` (video, audio) or `'scans'`. */
+	readonly unit?: Unit;
+	/** What the job would reserve, in `unit`: one scan, or the minutes of its `maxDurationSec`. */
+	readonly needed?: number;
+	/** What the plan has left this month, in `unit` (`allowance_exhausted` only). */
+	readonly planLeft?: number;
+	/** What the unit packs hold that no job has reserved, in `unit`. */
+	readonly packsLeft?: number;
+	/** The day the plan's month renews, `YYYY-MM-01` (`allowance_exhausted` only). */
+	readonly resetsOn?: string;
+
 	constructor(message: string, options: ApiErrorOptions = {}) {
 		super(message, options);
 		this.name = 'PaymentRequiredError';
+		const { unit, needed, plan_left: planLeft, packs_left: packsLeft, resets_on: resetsOn } = this.extra;
+		this.unit = typeof unit === 'string' ? (unit as Unit) : undefined;
+		this.needed = finiteNumber(needed);
+		this.planLeft = finiteNumber(planLeft);
+		this.packsLeft = finiteNumber(packsLeft);
+		this.resetsOn = typeof resetsOn === 'string' ? resetsOn : undefined;
 	}
 }
 
@@ -84,7 +115,11 @@ export class ValidationError extends ApiError {
 	}
 }
 
-/** Raised on HTTP 429 when concurrency caps or quotas are exceeded. */
+/**
+ * Raised on HTTP 429: `concurrency_limit`, as many jobs are running as the account runs at once; or
+ * `sandbox_quota_exceeded`, the free Sandbox's month is used up until `extra.resets_on`, and a request that could be
+ * retried is not.
+ */
 export class RateLimitError extends ApiError {
 	readonly retryAfterSec?: number;
 

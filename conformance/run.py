@@ -1,55 +1,55 @@
 #!/usr/bin/env python3
-"""Hold both SDKs to Milliframe's contracts, read where they are mounted and never copied here.
+"""Hold both SDKs to Milliframe's contracts and to the Cloud API's own OpenAPI document, each read where it is mounted
+and never copied here.
 
-    MILLIFRAME_META_DIR=/path/to/meta python3 conformance/run.py
+    MILLIFRAME_META_DIR=/path/to/meta MILLIFRAME_API_DIR=/path/to/api make conformance
 
-The contracts, fixtures and signing vectors stay outside this public repository: this script reads the scoped
-manifest that lists them (``<meta>/contracts/contract-manifests/sdks.json``, ``mode: conformance_only``: universal
-files below ``<meta>/contracts/``, and in its ``packs`` part the packs' files below ``<meta>/``), checks every listed
-file against its SHA-256, and runs every fixture and vector through the Python SDK in this process and the TypeScript
-SDK (``typescript/dist``, built beforehand) in a Node.js subprocess. It writes nothing.
+Two parts, each run where its checkout is mounted:
 
-Each item gets one expectation, and the two SDKs must reach the same outcome on it:
+* the contracts (``MILLIFRAME_META_DIR``): this script reads the scoped manifest that lists them
+  (``<meta>/contracts/contract-manifests/sdks.json``, ``mode: conformance_only``: universal files below
+  ``<meta>/contracts/``, and in its ``packs`` part the packs' files below ``<meta>/``), checks every listed file against
+  its SHA-256, and runs every fixture and vector through the Python SDK in this process and the TypeScript SDK
+  (``typescript/dist``, built beforehand) in a Node.js subprocess;
+* the API (``MILLIFRAME_API_DIR``): every call both SDKs make of the Cloud API, and every answer they read, held to
+  ``<api>/openapi.gen.json`` (``conformance/api.py``).
 
-* ``accept``: an accepted document parses and verifies (digests, request, what it says), a known answer is reproduced
-  byte for byte, and a replayed exchange is sent and read as the contract states it;
+It writes nothing. In the contracts part each item gets one expectation, and the two SDKs must reach the same outcome
+on it:
+
+* ``accept``: an accepted document parses and verifies (digests, request, what it says), and a known answer is
+  reproduced byte for byte;
 * ``reject``: a refused document is refused, and for the reason the contract names (one of the problem codes the rule
   maps to);
-* ``refuse-to-send``: a request the contract refuses is refused by the client before anything is sent;
 * ``held-elsewhere``: the refusal is the runtime's or the pack's to make (a pack's own verdict mapping, a signature
   the SDK cannot check without the key, a record's shape): run and reported, never required of the SDK;
-* ``out-of-scope``: a contract the SDK does not speak (the Console's session routes, licences, release documents,
-  pack answers and options): counted, its file checked, nothing run.
+* ``out-of-scope``: a contract the SDK does not speak (licences, release documents, pack answers and options):
+  counted, its file checked, nothing run.
 
 A refused fixture of a contract the SDK verifies that no rule below classifies fails the run: a new kind of refusal
-needs a decision, never a silent pass. Exit status: 0 all held, 1 something did not, 2 not mounted.
+needs a decision, never a silent pass. Exit status: 0 all held, 1 something did not, 2 nothing mounted.
 """
 
 from __future__ import annotations
 
 import hashlib
-import io
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
-import urllib.error
 from pathlib import Path
-from typing import Any, Callable
-from unittest.mock import patch
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python" / "src"))
 
 import milliframe  # noqa: E402
 from milliframe import (  # noqa: E402
-    ApiError,
     BatchJob,
-    Client,
     CustodyReceipt,
     InferenceEvent,
-    ValidationError,
     canonical_json,
     compute_custody_digest,
     compute_params_sha256,
@@ -61,13 +61,7 @@ from milliframe import (  # noqa: E402
 if Path(milliframe.__file__).resolve().parent != ROOT / "python" / "src" / "milliframe":
     raise SystemExit(f"conformance: imported milliframe from {milliframe.__file__}, not from this checkout")
 
-ACCEPT, REJECT, REFUSE_TO_SEND, HELD_ELSEWHERE, OUT_OF_SCOPE = (
-    "accept",
-    "reject",
-    "refuse-to-send",
-    "held-elsewhere",
-    "out-of-scope",
-)
+ACCEPT, REJECT, HELD_ELSEWHERE, OUT_OF_SCOPE = ("accept", "reject", "held-elsewhere", "out-of-scope")
 
 #: The contracts whose documents the SDK verifies itself.
 VERIFIED = {"inference-event.v1": "event", "batch-job.v1": "job", "custody-receipt.v1": "receipt"}
@@ -98,28 +92,6 @@ ELSEWHERE: list[tuple[str, str]] = [
     (r"^output_ttl_sec: maximum$", "a job record's own bounds (the SDK holds a request's)"),
     (r"^model_options/\S+: not$", "the Cloud's rule against local files in a job record"),
 ]
-#: The routes the SDK calls (an API key's); the others take the Console's session alone.
-SDK_ROUTES = {
-    "GET /v1/status",
-    "POST /v1/uploads",
-    "POST /v1/quotes",
-    "POST /v1/analyze",
-    "GET /v1/jobs",
-    "GET /v1/jobs/{job_id}",
-    "GET /v1/jobs/{job_id}/receipt",
-}
-#: The error class each SDK raises for an HTTP status (both SDKs map statuses alike).
-ERROR_CLASSES = {
-    400: "ValidationError",
-    401: "AuthenticationError",
-    402: "PaymentRequiredError",
-    403: "PermissionDeniedError",
-    404: "NotFoundError",
-    409: "ConflictError",
-    422: "ValidationError",
-    429: "RateLimitError",
-    503: "ServiceUnavailableError",
-}
 #: A receipt vector's refusal, by what it is refused for.
 VECTOR_REFUSALS = {
     "digest": (REJECT, frozenset({"digest_mismatch"})),
@@ -137,18 +109,19 @@ REFUSED_ROW = re.compile(
 def usage(message: str) -> None:
     print(f"conformance: {message}", file=sys.stderr)
     print(
-        "  Mount the private meta checkout and name it, for example:\n"
-        "    MILLIFRAME_META_DIR=/path/to/meta make conformance\n"
-        "  Nothing of it is copied here; `make audit` does not need it.",
+        "  Mount the private checkouts and name them, for example:\n"
+        "    MILLIFRAME_META_DIR=/path/to/meta MILLIFRAME_API_DIR=/path/to/api make conformance\n"
+        "  Nothing of them is copied here; `make audit` needs neither.",
         file=sys.stderr,
     )
     raise SystemExit(2)
 
 
-def mounted() -> Path:
+def mounted() -> Path | None:
+    """The meta checkout where ``MILLIFRAME_META_DIR`` names it, or None where it is not set."""
     named = os.environ.get("MILLIFRAME_META_DIR", "").strip()
     if not named:
-        usage("MILLIFRAME_META_DIR not set: the contracts are not mounted")
+        return None
     meta = Path(named).expanduser().resolve()
     manifest = meta / "contracts" / "contract-manifests" / "sdks.json"
     if not manifest.is_file():
@@ -232,25 +205,6 @@ def build_plan(meta: Path) -> Plan:
                     continue
                 expect, detail = classify(rule)
                 plan.add(item_id, VERIFIED[contract], expect, path=str(path), rule=rule, codes=sorted(detail) if expect == REJECT else None, whose=detail if expect == HELD_ELSEWHERE else None)
-        elif contract == "console-api.v1":
-            exchange = json.loads(path.read_text(encoding="utf-8"))
-            route = exchange.get("route")
-            rule = rules.get(Path(entry["file"]).name) if entry["expect"] == "refused" else None
-            if route not in SDK_ROUTES:
-                plan.add(item_id, "console", OUT_OF_SCOPE, why="a Console route: it takes the session cookie, never an API key")
-            elif entry["expect"] == "accepted":
-                status = exchange.get("status")
-                response = exchange.get("response")
-                if isinstance(status, int) and status >= 400 and isinstance(response, dict):
-                    # An accepted refusal is read as the error class its status maps to, with its code.
-                    raises = f"raised:{ERROR_CLASSES.get(status, 'ApiError')}:{response.get('error')}"
-                    plan.add(item_id, "console", ACCEPT, path=str(path), raises=raises)
-                else:
-                    plan.add(item_id, "console", ACCEPT, path=str(path))
-            elif rule is not None and rule.startswith("request/"):
-                plan.add(item_id, "console", REFUSE_TO_SEND, path=str(path), rule=rule)
-            else:
-                plan.add(item_id, "console", HELD_ELSEWHERE, path=str(path), rule=rule, whose="the API's answers (the SDK reads them leniently)")
         else:
             plan.add(item_id, "contract", OUT_OF_SCOPE, why=f"{contract}: no part of the SDK reads it")
 
@@ -357,120 +311,6 @@ def params_vector(vector: dict[str, Any]) -> dict[str, Any]:
     return outcome(True, (), params=stated == vector["params_sha256"])
 
 
-def _dropped(body: Any) -> Any:
-    """A request body without the members it leaves unsaid (null, an empty options map)."""
-    return {name: value for name, value in body.items() if value is not None and not (name == "model_options" and value == {})}
-
-
-def normalized_request(route: str, body: Any) -> Any:
-    """A request as the API reads it: an analyze request's packs as ids with their pins apart, output both by default."""
-    if not isinstance(body, dict):
-        return body
-    body = _dropped(body)
-    if route == "POST /v1/analyze":
-        entries = body.pop("models", None) or ([body["model"]] if "model" in body else [])
-        body.pop("model", None)
-        versions = dict(body.pop("model_versions", None) or {})
-        ids = []
-        for entry in entries:
-            name, _, pin = str(entry).partition("@")
-            ids.append(name)
-            if pin:
-                versions[name] = pin
-        body["models"] = ids
-        if versions:
-            body["model_versions"] = versions
-        body.setdefault("output", "both")
-    return body
-
-
-class _Answer:
-    def __init__(self, body: bytes, status: int) -> None:
-        self.status = status
-        self.headers = {"Content-Type": "application/json"}
-        self._body = io.BytesIO(body)
-
-    def read(self) -> bytes:
-        return self._body.read()
-
-    def __enter__(self) -> _Answer:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        return None
-
-
-def console_call(client: Client, route: str, request: Any) -> Callable[[], Any]:
-    request = request if isinstance(request, dict) else {}
-    if route == "GET /v1/status":
-        return client.status
-    if route == "POST /v1/uploads":
-        return lambda: client.create_upload(filename=request.get("filename"), size_bytes=request.get("size_bytes"), content_type=request.get("content_type"))
-    if route == "POST /v1/quotes":
-        return lambda: client.create_quote(
-            request_id=request.get("request_id"),
-            media_kind=request.get("media_kind"),
-            models=request.get("models"),
-            duration_sec=request.get("duration_sec"),
-            source_fps=request.get("source_fps"),
-            sandbox=request.get("sandbox"),
-        )
-    if route == "POST /v1/analyze":
-        names = ("source_uri", "media_kind", "model_versions", "model_options", "preset", "output", "chunk_sec", "output_ttl_sec", "webhook_url", "max_duration_sec", "sandbox", "accept")
-        arguments = {name: request[name] for name in names if request.get(name) is not None}
-        if "models" in request:
-            arguments["models"] = request["models"]
-        elif "model" in request:
-            arguments["model"] = request["model"]
-        return lambda: client.create_job(**arguments)
-    if route == "GET /v1/jobs/{job_id}/receipt":
-        return lambda: client.get_receipt("job_0000000000conformance")
-    if route == "GET /v1/jobs/{job_id}":
-        return lambda: client.get_job("job_0000000000conformance")
-    if route == "GET /v1/jobs":
-        return lambda: client.list_jobs()
-    raise KeyError(route)
-
-
-def replay_console(exchange: dict[str, Any]) -> dict[str, Any]:
-    route, status, response = exchange["route"], exchange["status"], exchange.get("response")
-    sent: list[Any] = []
-
-    def transport(request: Any, timeout: float | None = None) -> _Answer:
-        sent.append(request)
-        body = json.dumps(response).encode("utf-8")
-        if 200 <= status < 300:
-            return _Answer(body, status)
-        raise urllib.error.HTTPError(request.full_url, status, "answer", {"Content-Type": "application/json"}, io.BytesIO(body))  # type: ignore[arg-type]
-
-    with patch("urllib.request.urlopen", side_effect=transport):
-        client = Client(api_key="conformance-key", base_url="https://api.example.invalid", max_retries=0)
-        try:
-            result = console_call(client, route, exchange.get("request"))()
-        except ValidationError as err:
-            if not sent:
-                return outcome(False, ["refused_before_sending"])
-            return outcome(False, [f"raised:{type(err).__name__}:{err.code}"])
-        except ApiError as err:
-            return outcome(False, [f"raised:{type(err).__name__}:{err.code}"])
-        except milliframe.MilliframeError as err:
-            return outcome(False, [f"raised:{type(err).__name__}"])
-    checks: dict[str, bool] = {}
-    if exchange.get("request") is not None:
-        body = json.loads(sent[0].data) if sent and sent[0].data else None
-        checks["sent_as_stated"] = normalized_request(route, body) == normalized_request(route, exchange["request"])
-    if route == "GET /v1/jobs/{job_id}/receipt":
-        check = verify_custody_digest(result)
-        return outcome(check.ok, check.codes, **checks)
-    if route == "POST /v1/analyze":
-        checks["read"] = result.job_id == response["job"]["job_id"] and result.hold_usd == response.get("hold_usd")
-        return outcome(True, [problem.code for problem in semantic_problems(result)], **checks)
-    identity = {"GET /v1/status": "status", "POST /v1/uploads": "upload_id", "POST /v1/quotes": "quote_id"}.get(route)
-    if identity is not None:
-        checks["read"] = getattr(result, identity) == response[identity]
-    return outcome(True, (), **checks)
-
-
 def run_python(item: dict[str, Any]) -> dict[str, Any] | None:
     kind = item["kind"]
     if kind in ("event", "job", "receipt"):
@@ -479,8 +319,6 @@ def run_python(item: dict[str, Any]) -> dict[str, Any] | None:
         return receipt_vector(item["vector"])
     if kind == "params_vector":
         return params_vector(item["vector"])
-    if kind == "console" and "path" in item:
-        return replay_console(json.loads(Path(item["path"]).read_text(encoding="utf-8")))
     return None
 
 
@@ -511,8 +349,6 @@ def run_typescript(items: list[dict[str, Any]]) -> dict[str, Any]:
 def judge(item: dict[str, Any], seen: dict[str, Any]) -> str | None:
     """Why ``seen`` (one SDK's outcome) does not meet the item's expectation, or None."""
     expect = item["expect"]
-    if expect == ACCEPT and item.get("raises"):
-        return None if seen["codes"] == [item["raises"]] else f"read as {seen['codes'] or 'an answer'}, not {item['raises']}"
     if expect == ACCEPT:
         if not seen["accepted"]:
             return f"refused: {', '.join(seen['codes'])}"
@@ -523,13 +359,11 @@ def judge(item: dict[str, Any], seen: dict[str, Any]) -> str | None:
             return "admitted what the contract refuses"
         wanted = set(item["codes"])
         return None if wanted & set(seen["codes"]) else f"refused for {seen['codes']}, not for {sorted(wanted)}"
-    if expect == REFUSE_TO_SEND:
-        return None if seen["codes"] == ["refused_before_sending"] else f"sent it ({seen['codes'] or 'answered'})"
     return None
 
 
-def main() -> int:
-    meta = mounted()
+def contracts(meta: Path) -> tuple[list[str], list[str]]:
+    """The contracts part: what it ran, line by line, and every failure."""
     plan = build_plan(meta)
     unclassified = [item for item in plan.items if item["expect"] == "unclassified"]
     for item in unclassified:
@@ -558,18 +392,42 @@ def main() -> int:
             print(f"  held elsewhere: {item['id']}: {item.get('whose')}; the SDKs {said} it {python_seen['codes'] or ''}".rstrip())
 
     manifest = meta / "contracts" / "contract-manifests" / "sdks.json"
-    print(f"manifest: {manifest.name} {digest_of(manifest)} (meta)")
-    print(f"files held to their manifest SHA-256: {plan.integrity_checked}")  # type: ignore[attr-defined]
     meta_fixtures, pack_fixtures, vector_count = getattr(plan, "sources", (0, 0, 0))
-    print(f"items: {meta_fixtures} universal fixtures + {pack_fixtures} pack fixtures + {vector_count} signing vectors = {len(plan.items)}")
-    print("items: " + ", ".join(f"{counts.get(name, 0)} {name}" for name in (ACCEPT, REJECT, REFUSE_TO_SEND, HELD_ELSEWHERE, OUT_OF_SCOPE, "unclassified")))
-    if plan.failures:
-        print(f"FAIL: conformance: {len(plan.failures)} problem(s):", file=sys.stderr)
-        for failure in plan.failures:
+    ran = sum(counts.get(name, 0) for name in (ACCEPT, REJECT, HELD_ELSEWHERE))
+    lines = [
+        f"contracts: {manifest.name} {digest_of(manifest)} (meta)",
+        f"contracts: files held to their manifest SHA-256: {plan.integrity_checked}",  # type: ignore[attr-defined]
+        f"contracts: {meta_fixtures} universal fixtures + {pack_fixtures} pack fixtures + {vector_count} signing vectors = {len(plan.items)} items",
+        "contracts: " + ", ".join(f"{counts.get(name, 0)} {name}" for name in (ACCEPT, REJECT, HELD_ELSEWHERE, OUT_OF_SCOPE, "unclassified")),
+        f"contracts: Python and TypeScript agree on all {ran} items run",
+    ]
+    return lines, plan.failures
+
+
+def main() -> int:
+    meta = mounted()
+    spec = importlib.util.spec_from_file_location("conformance_api", ROOT / "conformance" / "api.py")
+    assert spec is not None and spec.loader is not None
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    document = api.mounted()
+    if meta is None and document is None:
+        usage("neither MILLIFRAME_META_DIR nor MILLIFRAME_API_DIR is set: nothing is mounted to hold the SDKs to")
+    failures: list[str] = []
+    for name, part, where in (("contracts", contracts, meta), ("api", api.run, document)):
+        if where is None:
+            variable = "MILLIFRAME_META_DIR" if name == "contracts" else "MILLIFRAME_API_DIR"
+            print(f"{name}: not run: {variable} is not set")
+            continue
+        lines, found = part(where)
+        print("\n".join(lines))
+        failures += found
+    if failures:
+        print(f"FAIL: conformance: {len(failures)} problem(s):", file=sys.stderr)
+        for failure in failures:
             print(f"  {failure}", file=sys.stderr)
         return 1
-    ran = sum(counts.get(name, 0) for name in (ACCEPT, REJECT, REFUSE_TO_SEND, HELD_ELSEWHERE))
-    print(f"conformance ok: Python and TypeScript agree on all {ran} items run, and every expectation holds")
+    print("conformance ok: every part mounted held, and Python and TypeScript agree on every item")
     return 0
 
 

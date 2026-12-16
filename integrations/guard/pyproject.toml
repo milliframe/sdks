@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "milliframe-guard"
-version = "0.1.0"
+version = "0.1.1"
 description = "Check PDFs, Office files and agent payloads with Milliframe on the Cloud API or your own server, with one result type and every custody record recomputed."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -24,8 +24,9 @@ classifiers = [
 	"Topic :: Security",
 	"Typing :: Typed",
 ]
-# analyze(payload=True), VerificationError and Client.local_backend arrive in milliframe 0.2.0.
-dependencies = ["milliframe>=0.2.0,<0.3"]
+# analyze(payload=True), VerificationError and Client.local_backend arrive in milliframe 0.2.0; 0.3.0 takes away
+# quotes, which the guard never used.
+dependencies = ["milliframe>=0.2.0,<0.4"]
 
 [project.optional-dependencies]
 openai-agents = ["openai-agents>=0.3"]

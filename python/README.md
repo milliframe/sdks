@@ -3,20 +3,20 @@
 Official `Apache-2.0` Python client for [Milliframe](https://milliframe.com?ref=pypi_milliframe): compact specialist models for video, audio, image, and document analysis behind one API.
 
 - **Zero core runtime dependencies** (Python 3.9+ standard library only).
-- **One interface across runtimes:** Hosted Cloud API (**100% Zero Training on Customer Uploads**), self-hosted `--network=none` containers, and pluggable local `Nano` execution.
+- **One interface across runtimes:** Hosted Cloud API (**Zero training on customer uploads**), self-hosted `--network=none` containers, and pluggable local `Nano` execution.
 - **Built-in offline verification:** Canonical SHA-256 chain-of-custody verification and constant-time HMAC-SHA256 webhook verification.
 - **Fails closed:** an answer that contradicts itself, a refusal that hands a file on, or an input handed back as a transformed output is refused before you can use it, and a job's receipt is verified before anything is downloaded.
 
 ## Installation
 
 ```sh
-pip install "milliframe>=0.2.0"
+pip install "milliframe>=0.3.0"
 ```
 
 For optional local `Nano` inference helpers (never required for Cloud or self-hosted servers):
 
 ```sh
-pip install "milliframe[local]>=0.2.0"
+pip install "milliframe[local]>=0.3.0"
 ```
 
 ## Quickstart
@@ -37,16 +37,13 @@ from milliframe import Client
 
 client = Client(api_key="YOUR_API_KEY")  # or set MILLIFRAME_API_KEY
 
-# A job that is not free is priced first, and agreed to in so many words before anything is uploaded
-quote = client.create_quote(request_id="clip-0001-quote", media_kind="video", model="pii-video@2026.12", duration_sec=720)
-print(quote.expected_usd, quote.max_hold_usd)
-
+# Nothing is charged per job: it runs on the minutes and scans your plan includes this month, then on unit packs
 job = client.analyze(
     file="clip.mp4",
     model="pii-video@2026.12",
     output="both",
     model_options={"pii-video": {"blur_style": "pixelate"}},
-    accept=quote.accept(consent=True, ceiling=quote.max_hold_usd),
+    max_duration_sec=720,  # reserves 12 minutes while it runs, not the four-hour cap
     wait=True,
 )
 
@@ -55,7 +52,7 @@ saved_path = client.download_output(job, destination="redacted.mp4")
 receipt = client.get_receipt(job.job_id)
 ```
 
-You can also control each stage explicitly with `client.upload_file(...)`, `client.create_job(...)`, `client.get_job(job_id)`, `client.list_jobs()`, and `client.wait_for_job(job_id)`. A Sandbox job needs no quote. The client says before sending when `max_duration_sec` passes the four-hour media cap (14400 s) or `output_ttl_sec` is outside 3600 to 78000 s.
+You can also control each stage explicitly with `client.upload_file(...)`, `client.create_job(...)`, `client.get_job(job_id)`, `client.list_jobs()`, and `client.wait_for_job(job_id)`. A job draws on minutes of media (video, audio) or scans (an image, a document, a 3D asset): first those your plan includes this month, then your unit packs. With neither, or with `sandbox=True`, it runs in the free, watermarked Sandbox. `create_job` answers with what pays for the job (`job.funding`: `"plan"`, `"pack"` or `"sandbox"`) and what it reserves while it runs (`job.reserved`): one scan, or the minutes of `max_duration_sec`, four hours when you state none. A job they cannot cover raises `PaymentRequiredError` before it runs, and says how far short it is. The client says before sending when `max_duration_sec` passes the four-hour media cap (14400 s) or `output_ttl_sec` is outside 3600 to 78000 s.
 
 `download_output(job, artifact=...)` verifies the job's custody receipt before it sends any request: its digest, its key family, the request it binds, the Cloud's signature boundary, and that a failed job names no file. The artifact must have a digest of its own in `custody.outputs_sha256`, and never the input's own digest. The bytes are then checked against that digest before they are returned or written. Any of these raises `VerificationError`; `verify_digest=False` skips only the last comparison. A bare URL carries no receipt and comes back as it is.
 
@@ -113,7 +110,7 @@ cli_client = Client(
     local_backend=SubprocessMfBackend(packs=["doc-forensics-2026.12.0.mfpack"]),
 )
 
-# Option B: Optional in-process Nano seam (requires pip install "milliframe[local]>=0.2.0"):
+# Option B: Optional in-process Nano seam (requires pip install "milliframe[local]>=0.3.0"):
 # your runner executes the weights; status() is ready once every file exists and a runner is attached
 def my_runner(**request):
     raise NotImplementedError("run the Nano weights in request['model_paths'] on request['data'] or request['file_path']")
@@ -147,24 +144,24 @@ def is_from_milliframe(raw_body: bytes, headers: dict) -> bool:
 
 `verify_custody_digest` also holds a job's receipt to the job's own request (`check.checked_files["request"]`), an event or a job to what it says (`milliframe.semantic_problems`), and a customer's key to a name outside Milliframe's four key families (`lic-key-`, `rcpt-key-`, `mfpack-key-`, `rel-key-`); `check.codes` names each kind of problem. It does not check a receipt's signature: that takes the signer's public key. For any other receipt, compare its `params_sha256` with `compute_params_sha256(models, model_options=..., output=..., mode=...)` over the request you sent. doc-redact's `deny_terms` count by their number only: your list and a job's `{"count": n}` give the same digest, and no receipt holds a term.
 
-## What 0.2.0 changes
+## What 0.3.0 changes
 
-- Every `analyze` answer is held to what it says, and a self-hosted or local answer that carries a receipt to that receipt, your input and (from a server) your request: a contradiction raises `VerificationError` in place of a result.
-- `download_output(job, ...)` verifies the job's receipt before it sends any request, refuses an artifact with no digest of its own or with the input's digest, and raises `VerificationError` (still a `MilliframeError`) for bytes that do not match.
-- Receipts name a customer's key outside all four key families, `rel-key-` included, and `CustodyVerification.codes` / `VerificationError.codes` name each problem.
-- New: `create_quote`, `Quote.accept(consent=True, ceiling=...)` and `accept=` on `create_job` / `analyze`, `"3d"` as a media kind, and the four-hour cap said before sending. `Client.local_backend` reads a local client's backend.
+- A Cloud job is counted in minutes of media and scans and is never charged on its own, as the API now has it: `create_quote`, `Quote`, `QuoteLine`, `Accept` and `accept=` on `create_job` / `analyze` are gone. A job runs on what the plan includes each month, then on unit packs, or in the Sandbox.
+- `create_job`'s answer states what the job reserves while it runs (`job.reserved`, a `Reserved`) beside `funding`, `watermark` and `max_duration_sec`; `quote_id`, `ceiling_usd` and `hold_usd` are gone, and `JobBilling.billed_usd` is `0.0`.
+- `PaymentRequiredError` says how far short a job is: `unit`, `needed`, `plan_left`, `packs_left` and `resets_on`.
+- A Sandbox month that is used up (429 `sandbox_quota_exceeded`) is not asked again, `health()` on the Cloud API raises `ValidationError` before sending (the Cloud API has no `/health`, and `status()` says whether it is open), and a version pin's patch has one to four digits, as the API takes it.
 
 ## Error handling
 
 Every exception inherits from `milliframe.MilliframeError`:
 
 - `AuthenticationError` (HTTP `401`)
-- `PaymentRequiredError` (HTTP `402`)
+- `PaymentRequiredError` (HTTP `402`; `.code` is `allowance_exhausted` when the plan's month and unit packs do not cover a job, `units_exhausted` when the packs of an account with no plan do not; `.unit`, `.needed`, `.plan_left`, `.packs_left` and `.resets_on` say by how much)
 - `PermissionDeniedError` (HTTP `403`)
 - `NotFoundError` (HTTP `404`)
 - `ConflictError` (HTTP `409`)
 - `ValidationError` (HTTP `400` / `422` and invalid arguments)
-- `RateLimitError` (HTTP `429`; `.retry_after` when the server names a wait)
+- `RateLimitError` (HTTP `429`; `.code` is `concurrency_limit`, or `sandbox_quota_exceeded`, which is never asked again; `.retry_after` when the server names a wait)
 - `ServiceUnavailableError` (HTTP `503`; `.code == "not_open"` while the hosted API is not open, raised at once and never retried)
 - `ApiError` (all HTTP errors including `5xx`, with `.status_code`, `.code`, `.reasons`, `.body`)
 - `JobTimeoutError` (polling timeout in `wait_for_job`)

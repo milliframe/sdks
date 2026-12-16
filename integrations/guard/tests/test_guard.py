@@ -20,6 +20,7 @@ from milliframe import (
     ConflictError,
     LocalRuntimeError,
     MilliframeError,
+    PaymentRequiredError,
     RateLimitError,
     ServiceUnavailableError,
     SubprocessMfBackend,
@@ -721,6 +722,21 @@ class CloudTest(unittest.TestCase):
             with self.assertRaises(MilliframeError) as caught:
                 wrong.audit_pdf(PDF)
             self.assertEqual(getattr(caught.exception, "status_code", None), 401)
+
+    def test_a_job_its_account_cannot_cover_is_said_in_units(self) -> None:
+        plan = PaymentRequiredError("HTTP 402 (allowance_exhausted)", status_code=402, code="allowance_exhausted")
+        packs = PaymentRequiredError("HTTP 402 (units_exhausted)", status_code=402, code="units_exhausted")
+        said = "This Milliframe account has no minutes or scans left for this check, so nothing was checked and nothing was charged. Add a pack in the Console at https://milliframe.com/console"
+        self.assertEqual(explain(plan), said + ", or wait for the plan's month to renew.")
+        self.assertEqual(explain(packs), said + ".")
+
+    def test_the_fake_answers_a_job_as_the_api_does(self) -> None:
+        with FakeMilliframe("cloud") as fake:
+            client = Client(api_key=fake.api_key, base_url=fake.base_url, max_retries=0)
+            upload = client.upload_file(PDF, filename="a.pdf", content_type="application/pdf")
+            job = client.create_job(source_uri=upload.source_uri, model="doc-forensics", media_kind="document")
+        self.assertEqual((job.funding, job.watermark, job.max_duration_sec), ("sandbox", True, None))
+        self.assertEqual((job.reserved.unit, job.reserved.units), ("scan", 1.0))  # type: ignore[union-attr]
 
     def test_a_failed_job(self) -> None:
         with FakeMilliframe("cloud") as fake:

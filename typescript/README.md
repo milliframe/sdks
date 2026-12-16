@@ -4,7 +4,7 @@ Official `Apache-2.0` JavaScript and TypeScript client for [Milliframe](https://
 
 - **Zero runtime dependencies** (native `fetch`, `WebAssembly`, `Worker`, and `SubtleCrypto`).
 - **Node 18+ (ESM & CommonJS)** with full TypeScript declarations; in a browser, `status()` and `milliframe/browser` (the Cloud calls carry an API key and are for a server).
-- **One interface across runtimes:** Hosted Cloud API (**100% Zero Training on Customer Uploads**), self-hosted `--network=none` containers, and zero-upload client-side browser WebAssembly packs.
+- **One interface across runtimes:** Hosted Cloud API (**Zero training on customer uploads**), self-hosted `--network=none` containers, and zero-upload client-side browser WebAssembly packs.
 - **Fails closed:** an answer that contradicts itself, a refusal that hands a file on, or an input handed back as a transformed output is refused before you can use it, and a job's receipt is verified before anything is downloaded.
 
 ## Installation
@@ -28,20 +28,18 @@ console.log(state.status, state.open, state.message);
 
 ```ts
 import { readFile } from 'node:fs/promises';
-import { MilliframeClient, acceptQuote } from 'milliframe';
+import { MilliframeClient } from 'milliframe';
 
 const client = new MilliframeClient({ apiKey: process.env.MILLIFRAME_API_KEY });
 
-// A job that is not free is priced first, and agreed to in so many words before anything is uploaded
-const quote = await client.createQuote({ requestId: 'clip-0001-quote', mediaKind: 'video', model: 'pii-video@2026.12', durationSec: 720 });
-
+// Nothing is charged per job: it runs on the minutes and scans your plan includes this month, then on unit packs
 const job = await client.analyze({
 	data: await readFile('clip.mp4'),
 	filename: 'clip.mp4',
 	model: 'pii-video@2026.12',
 	output: 'both',
 	modelOptions: { 'pii-video': { blur_style: 'pixelate' } },
-	accept: acceptQuote(quote, { consent: true, ceilingUsd: quote.max_hold_usd }),
+	maxDurationSec: 720, // reserves 12 minutes while it runs, not the four-hour cap
 	wait: true
 });
 
@@ -50,7 +48,7 @@ const redactedBytes = await client.downloadOutput(job);
 const receipt = await client.getReceipt(job.job_id);
 ```
 
-You can also call `createUpload()`, `uploadBytes()`, `createJob()`, `getJob()`, `listJobs()`, and `waitForJob()` directly. A Sandbox job needs no quote. The client says before sending when `maxDurationSec` passes the four-hour media cap (14400 s) or `outputTtlSec` is outside 3600 to 78000 s.
+You can also call `createUpload()`, `uploadBytes()`, `createJob()`, `getJob()`, `listJobs()`, and `waitForJob()` directly. A job draws on minutes of media (video, audio) or scans (an image, a document, a 3D asset): first those your plan includes this month, then your unit packs. With neither, or with `sandbox: true`, it runs in the free, watermarked Sandbox. `createJob()` answers with what pays for the job (`job.funding`: `'plan'`, `'pack'` or `'sandbox'`) and what it reserves while it runs (`job.reserved`): one scan, or the minutes of `maxDurationSec`, four hours when you state none. A job they cannot cover throws `PaymentRequiredError` before it runs, and says how far short it is. The client says before sending when `maxDurationSec` passes the four-hour media cap (14400 s) or `outputTtlSec` is outside 3600 to 78000 s.
 
 `downloadOutput(job, { artifact })` verifies the job's custody receipt before it sends any request: its digest, its key family, the request it binds, the Cloud's signature boundary, and that a failed job names no file. The artifact must have a digest of its own in `custody.outputs_sha256`, and never the input's own digest. The bytes are then checked against that digest before they are returned. Any of these throws `VerificationError`; `verifyDigest: false` skips only the last comparison. A bare URL carries no receipt and comes back as it is.
 
@@ -154,16 +152,16 @@ export async function isFromMilliframe(rawBody: Uint8Array, headers: Headers): P
 
 It also holds a job's receipt to the job's own request (`check.checkedFiles.request`), an event or a job to what it says (`semanticProblems`), and a customer's key to a name outside Milliframe's four key families (`lic-key-`, `rcpt-key-`, `mfpack-key-`, `rel-key-`); `check.codes` names each kind of problem (`ProblemCode`). It does not check a receipt's signature: that takes the signer's public key. For any other receipt, compare its `params_sha256` with `computeParamsSha256({ models, modelOptions, output, mode })` over the request you sent. doc-redact's `deny_terms` count by their number only: your list and a job's `{ count: n }` give the same digest, and no receipt holds a term. A box's sides count the same whether you write `72` or `72.0`. Read a job with `parseJson(text)` as well: if its options hold a float such as `1.0` (a normalized box `[0.0, 0.85, 1.0, 1.0]`, say), the same job read by `JSON.parse` is refused.
 
-## What 0.2.0 changes
+## What 0.3.0 changes
 
-- Every `analyze` answer is held to what it says, and a server's or browser pack's answer that carries a receipt to that receipt and your input (a server's to your request too): a contradiction throws `VerificationError` in place of a result.
-- `downloadOutput(job)` verifies the job's receipt before it sends any request, refuses an artifact with no digest of its own or with the input's digest, and throws `VerificationError` (still a `MilliframeError`) for bytes that do not match. A job answer without the members every job states is refused as malformed.
-- Receipts name a customer's key outside all four key families, `rel-key-` included, and `CustodyVerification.codes` / `VerificationError.codes` name each problem (`ProblemCode`).
-- New: `createQuote`, `acceptQuote(quote, { consent: true, ceilingUsd })` and `accept` on `createJob` / `analyze`, `'3d'` as a media kind, and the four-hour cap said before sending. `DocForensicsOptions` types `evidence_text` alone, the one option the pack takes, and the option types of a pack no longer offered are gone (its options still type as a plain object).
+- A Cloud job is counted in minutes of media and scans and is never charged on its own, as the API now has it: `createQuote`, `acceptQuote`, the `Quote`, `QuoteLine`, `Accept` and `CreateQuoteOptions` types, and `accept` on `createJob` / `analyze` are gone. A job runs on what the plan includes each month, then on unit packs, or in the Sandbox.
+- `createJob()`'s answer states what the job reserves while it runs (`job.reserved`, a `Reserved`) beside `funding` (now typed `Funding`), `watermark` and `max_duration_sec`; `quote_id`, `ceiling_usd` and `hold_usd` are gone, and `JobBilling.billed_usd` is `0`.
+- `PaymentRequiredError` says how far short a job is: `unit` (a `Unit`), `needed`, `planLeft`, `packsLeft` and `resetsOn`.
+- A Sandbox month that is used up (429 `sandbox_quota_exceeded`) is not asked again, `health()` on the Cloud API throws `ValidationError` before sending (the Cloud API has no `/health`, and `status()` says whether it is open), and a version pin's patch has one to four digits, as the API takes it.
 
 ## Error handling
 
-Every error extends `MilliframeError`: `ApiError`, `AuthenticationError` (401), `PaymentRequiredError` (402), `PermissionDeniedError` (403), `NotFoundError` (404), `ConflictError` (409), `ValidationError` (400/422), `RateLimitError` (429), `ServiceUnavailableError` (503; `code` `not_open` while the hosted API is not open, thrown at once and never retried), `JobTimeoutError`, `LocalRuntimeError`, and `VerificationError` (an answer that does not hold to its custody record or contradicts itself, thrown by `analyze` in place of a result, and by `downloadOutput(job)` before any request for a receipt that does not hold and after it for bytes the job does not bind; each mismatch is in `problems`, and each kind in `codes`, such as `ok_contradicts_verdict`, `refusal_binds_output`, `input_as_output`, `output_unbound` or `key_family`).
+Every error extends `MilliframeError`: `ApiError`, `AuthenticationError` (401), `PaymentRequiredError` (402; `code` `allowance_exhausted` when the plan's month and unit packs do not cover a job, `units_exhausted` when the packs of an account with no plan do not; `unit`, `needed`, `planLeft`, `packsLeft` and `resetsOn` say by how much), `PermissionDeniedError` (403), `NotFoundError` (404), `ConflictError` (409), `ValidationError` (400/422), `RateLimitError` (429; `code` `concurrency_limit`, or `sandbox_quota_exceeded`, which is never asked again), `ServiceUnavailableError` (503; `code` `not_open` while the hosted API is not open, thrown at once and never retried), `JobTimeoutError`, `LocalRuntimeError`, and `VerificationError` (an answer that does not hold to its custody record or contradicts itself, thrown by `analyze` in place of a result, and by `downloadOutput(job)` before any request for a receipt that does not hold and after it for bytes the job does not bind; each mismatch is in `problems`, and each kind in `codes`, such as `ok_contradicts_verdict`, `refusal_binds_output`, `input_as_output`, `output_unbound` or `key_family`).
 
 ## Enterprise licensing & custom rules
 

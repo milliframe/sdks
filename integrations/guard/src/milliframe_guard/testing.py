@@ -659,7 +659,13 @@ class FakeMilliframe:
             )
         self._jobs[job_id] = {"job": job, "polls": self.polls_before_done}
         shown = dict(job, status="queued", artifacts=None, custody=None, error=None, completed_at_utc=None, billing=None) if self.polls_before_done else job
-        return 202, {"job": shown, "funding": "sandbox", "watermark": False}
+        # Who pays and what the job reserves while it runs: the fake runs every job in the watermarked Sandbox.
+        if job["media_kind"] in ("video", "audio"):
+            seconds = int(body.get("max_duration_sec") or 14400)
+            reserved: dict[str, Any] = {"unit": "minute", "units": round(seconds / 60, 4)}
+        else:
+            seconds, reserved = None, {"unit": "scan", "units": 1}
+        return 202, {"job": shown, "funding": "sandbox", "watermark": True, "max_duration_sec": seconds, "reserved": reserved}
 
     def _run_cli(self, argv: Sequence[str], stdin: bytes) -> tuple[int, bytes, bytes]:
         """``mf analyze`` as the CLI runs it: ``(exit status, standard output, standard error)``.

@@ -29,7 +29,6 @@ from .local import LocalNanoBackend, OnnxNanoBackend, SubprocessMfBackend
 from .semantics import Problem, semantic_problems
 from .types import (
     MAX_MEDIA_DURATION_SEC,
-    Accept,
     Analysis,
     BatchJob,
     CustodyReceipt,
@@ -40,9 +39,8 @@ from .types import (
     JobBilling,
     JobError,
     Payload,
-    Quote,
-    QuoteLine,
     ReasonCode,
+    Reserved,
     Status,
     StatusResult,
     UploadTarget,
@@ -61,7 +59,6 @@ from .verification import (
 )
 
 __all__ = [
-    "Accept",
     "Analysis",
     "ApiError",
     "AuthenticationError",
@@ -88,10 +85,9 @@ __all__ = [
     "PaymentRequiredError",
     "PermissionDeniedError",
     "Problem",
-    "Quote",
-    "QuoteLine",
     "RateLimitError",
     "ReasonCode",
+    "Reserved",
     "ServiceUnavailableError",
     "Status",
     "StatusResult",

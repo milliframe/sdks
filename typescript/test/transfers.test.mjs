@@ -5,8 +5,10 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { MilliframeClient, MilliframeError, ValidationError } from '../dist/index.js';
 
-const SLOW_MS = 700;
-const REQUEST_TIMEOUT_MS = 200;
+// The request timeout is the Python twin's (0.8 s): wide enough for a loaded machine's loopback, and well short of how
+// long the storage stand-in takes, so each transfer still outlasts it.
+const SLOW_MS = 2000;
+const REQUEST_TIMEOUT_MS = 800;
 
 function listen(handler) {
 	return new Promise((resolve) => {

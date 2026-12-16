@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email.utils
 import json
+import math
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
@@ -42,8 +43,49 @@ class AuthenticationError(ApiError):
     """Raised on HTTP 401 when the API key is missing, invalid, or revoked."""
 
 
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
 class PaymentRequiredError(ApiError):
-    """Raised on HTTP 402 when available credit or billing status blocks a job."""
+    """Raised on HTTP 402: what pays for hosted jobs cannot cover this one, so it was not queued and nothing was
+    reserved. Nothing is charged per job: a job draws on minutes of media (video, audio) or scans that a plan includes
+    each month or that unit packs hold.
+
+    ``code`` says which fell short: ``"allowance_exhausted"``, the plan's month and the unit packs together;
+    ``"units_exhausted"``, the unit packs of an account with no plan. The members say by how much, each ``None`` where
+    the answer does not state it: :attr:`unit`, :attr:`needed`, :attr:`plan_left`, :attr:`packs_left` and
+    :attr:`resets_on`. A shorter ``max_duration_sec``, another pack or the plan's next month lets the job run.
+    """
+
+    @property
+    def unit(self) -> str | None:
+        """What the job is counted in: ``"media_minutes"`` (video, audio) or ``"scans"``."""
+        value = self.extra.get("unit")
+        return value if isinstance(value, str) else None
+
+    @property
+    def needed(self) -> float | None:
+        """What the job would reserve, in :attr:`unit`: one scan, or the minutes of its ``max_duration_sec``."""
+        return _number(self.extra.get("needed"))
+
+    @property
+    def plan_left(self) -> float | None:
+        """What the plan has left this month, in :attr:`unit` (``allowance_exhausted`` only)."""
+        return _number(self.extra.get("plan_left"))
+
+    @property
+    def packs_left(self) -> float | None:
+        """What the unit packs hold that no job has reserved, in :attr:`unit`."""
+        return _number(self.extra.get("packs_left"))
+
+    @property
+    def resets_on(self) -> str | None:
+        """The day the plan's month renews, ``YYYY-MM-01`` (``allowance_exhausted`` only)."""
+        value = self.extra.get("resets_on")
+        return value if isinstance(value, str) else None
 
 
 class PermissionDeniedError(ApiError):
@@ -63,7 +105,9 @@ class ValidationError(ApiError):
 
 
 class RateLimitError(ApiError):
-    """Raised on HTTP 429 when concurrency caps or rate/sandbox quotas are exceeded."""
+    """Raised on HTTP 429: ``concurrency_limit``, as many jobs are running as the account runs at once; or
+    ``sandbox_quota_exceeded``, the free Sandbox's month is used up until ``extra["resets_on"]``, and a request that
+    could be retried is not."""
 
     def __init__(
         self,

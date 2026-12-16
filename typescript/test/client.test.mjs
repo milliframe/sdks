@@ -76,7 +76,7 @@ function sampleJob(jobId = 'job_01TSJOB0001', overrides = {}) {
 					media_duration_sec: 60,
 					chunks_processed: 1,
 					source_fps: 30,
-					billed_usd: 0.035
+					billed_usd: 0
 				}
 			: null,
 		artifacts: null,
@@ -175,9 +175,10 @@ test('Cloud presigned upload, analyze, waitForJob, getReceipt, and verified down
 				status: 202,
 				body: JSON.stringify({
 					job: sampleJob('job_01TSJOB0001', { models: body.models, media_kind: body.media_kind }),
-					funding: 'credits',
+					funding: 'plan',
 					watermark: false,
-					max_duration_sec: 300
+					max_duration_sec: 300,
+					reserved: { unit: 'minute', units: 5 }
 				})
 			};
 		}
@@ -279,12 +280,19 @@ test('downloadOutput rejects tampered bytes unless verifyDigest is false', async
 	assert.equal(new TextDecoder().decode(raw), 'corrupt-bytes');
 });
 
+test('the Cloud API has no /health: said before anything is sent', async () => {
+	const seen = api.seen.length;
+	const client = new MilliframeClient({ apiKey: 'test-ts-token', baseUrl: apiBase, maxRetries: 0 });
+	await assert.rejects(client.health(), (err) => err instanceof ValidationError && /no \/health/.test(err.message));
+	assert.equal(api.seen.length, seen);
+});
+
 test('HTTP error status mapping, retries, listJobs, timeout, and failure handling', async () => {
 	const client = new MilliframeClient({ apiKey: 'test-ts-token', baseUrl: apiBase, maxRetries: 0 });
 	const cases = [
 		[400, ValidationError, { error: 'bad_request', message: 'Bad request.' }],
 		[401, AuthenticationError, { error: 'unauthorized', message: 'Bad key.' }],
-		[402, PaymentRequiredError, { error: 'insufficient_credits', message: 'No credits.' }],
+		[402, PaymentRequiredError, { error: 'units_exhausted', message: 'Add a pack.', unit: 'scans', needed: 1, packs_left: 0 }],
 		[403, PermissionDeniedError, { error: 'cloud_terms_required', message: 'Accept terms.' }],
 		[404, NotFoundError, { error: 'not_found', message: 'Missing.' }],
 		[409, ConflictError, { error: 'model_not_available', message: 'Closed.' }],

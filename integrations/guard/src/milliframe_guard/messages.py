@@ -44,7 +44,12 @@ def explain(err: BaseException, guard: Guard | None = None) -> str:
     if isinstance(err, AuthenticationError):
         return "The Milliframe API key was not accepted, so nothing was checked. Check MILLIFRAME_API_KEY."
     if isinstance(err, PaymentRequiredError):
-        return "This Milliframe account has no credit left for this check. Add credit in the Console at https://milliframe.com/console."
+        # Nothing is charged per check: it draws on minutes and scans a plan includes each month or unit packs hold.
+        renew = ", or wait for the plan's month to renew" if err.code == "allowance_exhausted" else ""
+        return (
+            "This Milliframe account has no minutes or scans left for this check, so nothing was checked and nothing "
+            f"was charged. Add a pack in the Console at https://milliframe.com/console{renew}."
+        )
     if isinstance(err, (PermissionDeniedError, ConflictError, RateLimitError)):
         return f"Milliframe refused the request: {err.message}"
     if isinstance(err, ValidationError):

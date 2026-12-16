@@ -11,17 +11,19 @@ import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 from milliframe import (
-    Accept,
     BatchJob,
     Client,
     CustodyReceipt,
     MilliframeError,
-    Quote,
+    PaymentRequiredError,
+    RateLimitError,
+    Reserved,
     ValidationError,
     VerificationError,
     compute_custody_digest,
@@ -533,74 +535,103 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(cloud().download_output(f"{STORAGE}/anything"), b"anything")
 
 
-QUOTE = {
-    "quote_id": "quo_" + "0" * 32,
-    "request_id": "quote-request-0001",
-    "media_kind": "video",
-    "models": ["pii-video"],
-    "funding": "credits",
-    "watermark": False,
-    "unit": "minute",
-    "units": 12,
-    "lines": [{"model": "pii-video", "rate_usd": 0.35, "amount_usd": 4.2}],
-    "expected_usd": 4.2,
-    "max_hold_usd": 8.4,
-    "max_duration_sec": 720,
-    "available_usd": 25,
-    "smallest_purchase_usd": None,
-    "residual_usd": 20.8,
-    "created_at": "2026-12-01T00:00:00Z",
-    "expires_at": "2026-12-01T00:15:00Z",
-}
+def refusal(status: int, body: dict[str, Any]) -> urllib.error.HTTPError:
+    """What ``urlopen`` raises for an answer of ``status``: the API's refusal, in JSON."""
+    return urllib.error.HTTPError(f"{BASE}/v1/analyze", status, "refused", {"Content-Type": "application/json"}, io.BytesIO(json.dumps(body).encode()))  # type: ignore[arg-type]
 
 
-class QuoteTest(unittest.TestCase):
-    """``POST /v1/quotes`` and consent in so many words (``accept(consent=True, ceiling=...)``)."""
+def queued(media_kind: str, funding: str, reserved: dict[str, Any], max_duration_sec: int | None) -> _Answer:
+    """``POST /v1/analyze``'s answer: the job, what pays for it and what it reserves while it runs."""
+    job = cloud_job(status="queued", artifacts={})
+    job.update(media_kind=media_kind, custody=None, completed_at_utc=None)
+    envelope = {"job": job, "funding": funding, "watermark": funding == "sandbox", "max_duration_sec": max_duration_sec, "reserved": reserved}
+    return _Answer(json.dumps(envelope).encode(), "application/json", status=202)
 
-    def test_quote_then_accept_then_job(self) -> None:
-        job = cloud_job(status="queued", artifacts={})
-        job["custody"] = None
-        envelope = {
-            "job": job,
-            "funding": "credits",
-            "watermark": False,
-            "max_duration_sec": 720,
-            "quote_id": QUOTE["quote_id"],
-            "ceiling_usd": 8.4,
-            "hold_usd": 8.4,
-        }
-        answers = [_Answer(json.dumps(QUOTE).encode(), "application/json"), _Answer(json.dumps(envelope).encode(), "application/json")]
-        with patch("urllib.request.urlopen", side_effect=answers) as send:
-            client = cloud()
-            quote = client.create_quote(request_id="quote-request-0001", media_kind="video", model="pii-video@2026.12", duration_sec=720)
-            self.assertIsInstance(quote, Quote)
-            self.assertEqual(quote.max_hold_usd, 8.4)
-            consent = quote.accept(consent=True, ceiling=quote.max_hold_usd)
-            created = client.create_job(source_uri="r2://scratch/org/clip.mp4", model="pii-video", accept=consent)
-        asked, submitted = (call.args[0] for call in send.call_args_list)
-        self.assertEqual(asked.full_url, BASE + "/v1/quotes")
+
+class UnitBillingTest(unittest.TestCase):
+    """A Cloud job draws on minutes and scans included or bought before: no quote, no consent, no money per job."""
+
+    def test_the_answer_says_what_pays_and_what_the_job_reserves(self) -> None:
+        with patch("urllib.request.urlopen", return_value=queued("video", "plan", {"unit": "minute", "units": 12}, 720)) as send:
+            job = cloud().create_job(source_uri="r2://scratch/org/clip.mp4", model="pii-video@2026.12", max_duration_sec=720)
         self.assertEqual(
-            json.loads(asked.data),
-            {"request_id": "quote-request-0001", "media_kind": "video", "models": ["pii-video@2026.12"], "duration_sec": 720},
+            json.loads(send.call_args.args[0].data),
+            {
+                "models": ["pii-video"],
+                "model_versions": {"pii-video": "2026.12"},
+                "media_kind": "video",
+                "source_uri": "r2://scratch/org/clip.mp4",
+                "output": "both",
+                "max_duration_sec": 720,
+            },
         )
-        self.assertEqual(json.loads(submitted.data)["accept"], {"quote_id": QUOTE["quote_id"], "consent": True, "ceiling_usd": 8.4})
-        self.assertEqual((created.quote_id, created.ceiling_usd, created.hold_usd), (QUOTE["quote_id"], 8.4, 8.4))
+        self.assertEqual((job.funding, job.watermark, job.max_duration_sec), ("plan", False, 720))
+        self.assertEqual(job.reserved, Reserved(unit="minute", units=12.0))
+        with patch("urllib.request.urlopen", return_value=queued("document", "sandbox", {"unit": "scan", "units": 1}, None)) as send:
+            scan = cloud().create_job(source_uri="r2://scratch/org/input.pdf", model="doc-redact", sandbox=True)
+        self.assertIs(json.loads(send.call_args.args[0].data)["sandbox"], True)
+        self.assertEqual((scan.funding, scan.watermark, scan.max_duration_sec), ("sandbox", True, None))
+        self.assertEqual((scan.reserved.unit, scan.reserved.units), ("scan", 1.0))  # type: ignore[union-attr]
 
-    def test_consent_is_never_implied(self) -> None:
-        quote = Quote.from_dict(QUOTE)
-        for consent in (False, None, 1, "yes"):
-            with self.subTest(consent=consent):
-                with self.assertRaises(ValidationError):
-                    quote.accept(consent=consent, ceiling=8.4)  # type: ignore[arg-type]
-        for ceiling in (0, -1, float("nan"), float("inf"), True, "8.4"):
-            with self.subTest(ceiling=ceiling):
-                with self.assertRaises(ValidationError):
-                    quote.accept(consent=True, ceiling=ceiling)  # type: ignore[arg-type]
-        with self.assertRaises(ValidationError):
-            Accept(quote_id=QUOTE["quote_id"], consent=False, ceiling_usd=1.0)
+    def test_a_job_read_back_states_no_envelope_and_a_malformed_reservation_is_no_answer(self) -> None:
+        with patch("urllib.request.urlopen", return_value=_Answer(json.dumps(cloud_job()).encode(), "application/json")):
+            job = cloud().get_job("job_0000000000000001")
+        self.assertEqual((job.funding, job.watermark, job.max_duration_sec, job.reserved), (None, None, None, None))
+        for reserved in ({"unit": "scan"}, {"unit": "scan", "units": "1"}, {"unit": 1, "units": 1}):
+            with self.subTest(reserved=reserved):
+                with patch("urllib.request.urlopen", return_value=queued("document", "pack", reserved, None)):
+                    with self.assertRaisesRegex(MilliframeError, "Malformed batch job response envelope"):
+                        cloud().create_job(source_uri="r2://scratch/org/input.pdf", model="doc-redact")
+
+    def test_no_quote_and_no_consent_are_left_to_send(self) -> None:
+        import milliframe
+
+        for retired in ("Quote", "QuoteLine", "Accept"):
+            self.assertFalse(hasattr(milliframe, retired), retired)
+        self.assertFalse(hasattr(Client, "create_quote"))
         with no_request():
-            with self.assertRaises(ValidationError):
-                cloud().create_job(source_uri="r2://scratch/a.mp4", model="pii-video", accept={"quote_id": "q", "ceiling_usd": 1})
+            with self.assertRaises(TypeError):
+                cloud().create_job(source_uri="r2://scratch/a.mp4", model="pii-video", accept={"quote_id": "q"})  # type: ignore[call-arg]
+            with self.assertRaises(TypeError):
+                Client.from_local_server().analyze(b"x", model="doc-redact", accept={"quote_id": "q"})  # type: ignore[call-overload]
+
+    def test_a_refused_job_says_how_far_short_it_is(self) -> None:
+        plan_short = {
+            "error": "allowance_exhausted",
+            "message": "This job may use 240 minutes of media and the plan has 12.5 left this month.",
+            "unit": "media_minutes",
+            "needed": 240,
+            "plan_left": 12.5,
+            "packs_left": 0,
+            "resets_on": "2027-01-01",
+        }
+        packs_short = {"error": "units_exhausted", "message": "Add a pack.", "unit": "scans", "needed": 1, "packs_left": 0}
+        for body, members in (
+            (plan_short, ("media_minutes", 240.0, 12.5, 0.0, "2027-01-01")),
+            (packs_short, ("scans", 1.0, None, 0.0, None)),
+            ({"error": "allowance_exhausted", "message": "Short.", "needed": "240", "plan_left": True, "unit": 7}, (None, None, None, None, None)),
+        ):
+            with self.subTest(code=body["error"]):
+                with patch("urllib.request.urlopen", side_effect=refusal(402, body)) as send:
+                    with self.assertRaises(PaymentRequiredError) as caught:
+                        cloud().create_job(source_uri="r2://scratch/a.mp4", model="pii-video", idempotency_key="idem-0000-0001")
+                err = caught.exception
+                self.assertEqual(send.call_count, 1)  # a 402 is never asked again
+                self.assertEqual((err.status_code, err.code), (402, body["error"]))
+                self.assertEqual((err.unit, err.needed, err.plan_left, err.packs_left, err.resets_on), members)
+
+    def test_a_used_up_sandbox_month_is_not_asked_again(self) -> None:
+        month = {"error": "sandbox_quota_exceeded", "message": "This month's free scans are used.", "resets_on": "2027-01-01"}
+        busy = {"error": "concurrency_limit", "message": "1 job(s) are running.", "limit": 1, "in_flight": 1}
+        client = Client(api_key="test-key", base_url=BASE, max_retries=2, retry_backoff_sec=0.001)
+        for body, asked in ((month, 1), (busy, 3)):
+            with self.subTest(code=body["error"]):
+                with patch("urllib.request.urlopen", side_effect=[refusal(429, body) for _ in range(3)]) as send:
+                    with self.assertRaises(RateLimitError) as caught:
+                        client.create_job(source_uri="r2://scratch/a.pdf", model="doc-redact", idempotency_key="idem-0000-0002")
+                self.assertEqual(send.call_count, asked)
+                self.assertEqual(caught.exception.code, body["error"])
+        self.assertEqual(caught.exception.extra, {"limit": 1, "in_flight": 1})
 
     def test_the_four_hour_cap_and_the_other_bounds_are_said_before_sending(self) -> None:
         with no_request():
@@ -615,22 +646,14 @@ class QuoteTest(unittest.TestCase):
                 with self.subTest(**kwargs):
                     with self.assertRaises(ValidationError):
                         client.create_job(source_uri="r2://scratch/a.mp4", model="pii-video", **kwargs)
-            with self.assertRaises(ValidationError):
-                client.create_quote(request_id="quote-request-0001", media_kind="video", model="pii-video", duration_sec=14401)
-            with self.assertRaises(ValidationError):
-                client.create_quote(request_id="quote-request-0001", media_kind="video", model="pii-video")
-            with self.assertRaises(ValidationError):
-                client.create_quote(request_id="quote-request-0001", media_kind="document", model="doc-redact", duration_sec=10)
-            with self.assertRaises(ValidationError):
-                client.create_quote(request_id="short", media_kind="document", model="doc-redact")
-            with self.assertRaises(ValidationError):
-                Client.from_local_server().analyze(b"x", model="doc-redact", accept={"quote_id": "q", "consent": True, "ceiling_usd": 1})
+            with self.assertRaisesRegex(ValidationError, "version pin"):  # a patch of five digits is no pin the API takes
+                client.create_job(source_uri="r2://scratch/a.mp4", model="pii-video@2026.12.12345")
 
     def test_a_3d_asset_is_a_media_kind_of_its_own(self) -> None:
-        with patch("urllib.request.urlopen", return_value=_Answer(json.dumps({**QUOTE, "media_kind": "3d", "unit": "scan", "units": 1, "max_duration_sec": None}).encode(), "application/json")) as send:
-            quote = cloud().create_quote(request_id="quote-request-0002", media_kind="3d", model="hand-pose-3d")
-        self.assertEqual(quote.media_kind, "3d")
-        self.assertNotIn("duration_sec", json.loads(send.call_args.args[0].data))
+        with patch("urllib.request.urlopen", return_value=queued("3d", "pack", {"unit": "scan", "units": 1}, None)) as send:
+            job = cloud().create_job(source_uri="r2://scratch/org/scene.usdz", model="hand-pose-3d", media_kind="3d")
+        self.assertEqual(json.loads(send.call_args.args[0].data)["media_kind"], "3d")
+        self.assertEqual((job.media_kind, job.funding, job.reserved.unit), ("3d", "pack", "scan"))  # type: ignore[union-attr]
 
 
 class ProblemCodeParityTest(unittest.TestCase):

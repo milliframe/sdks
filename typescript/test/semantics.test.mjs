@@ -3,14 +3,16 @@
 // where none may be.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import * as sdk from '../dist/index.js';
 import {
 	MilliframeClient,
 	MilliframeError,
+	PaymentRequiredError,
 	ProblemCode,
+	RateLimitError,
 	RESERVED_KEY_PREFIXES,
 	ValidationError,
 	VerificationError,
-	acceptQuote,
 	computeCustodyDigest,
 	computeEventResultSha256,
 	computeParamsSha256,
@@ -397,66 +399,112 @@ test('the audit certificate is held to the job receipt, and a bare URL comes bac
 	assert.deepEqual(await cloud(async () => new Response(anything)).downloadOutput(`${STORAGE}/anything`), anything);
 });
 
-const QUOTE = {
-	quote_id: `quo_${'0'.repeat(32)}`,
-	request_id: 'quote-request-0001',
-	media_kind: 'video',
-	models: ['pii-video'],
-	funding: 'credits',
-	watermark: false,
-	unit: 'minute',
-	units: 12,
-	lines: [{ model: 'pii-video', rate_usd: 0.35, amount_usd: 4.2 }],
-	expected_usd: 4.2,
-	max_hold_usd: 8.4,
-	max_duration_sec: 720,
-	available_usd: 25,
-	smallest_purchase_usd: null,
-	residual_usd: 20.8,
-	created_at: '2026-12-01T00:00:00Z',
-	expires_at: '2026-12-01T00:15:00Z'
-};
-
-test('quote, consent in so many words, then the job', async () => {
+/** `POST /v1/analyze`'s answer: the job, what pays for it and what it reserves while it runs. */
+async function queued(mediaKind, funding, reserved, maxDurationSec) {
 	const job = await cloudJob({ status: 'queued', artifacts: {} });
-	job.custody = null;
-	const envelope = { job, funding: 'credits', watermark: false, max_duration_sec: 720, quote_id: QUOTE.quote_id, ceiling_usd: 8.4, hold_usd: 8.4 };
+	Object.assign(job, { media_kind: mediaKind, custody: null, completed_at_utc: null });
+	const envelope = { job, funding, watermark: funding === 'sandbox', max_duration_sec: maxDurationSec, reserved };
+	return Response.json(envelope, { status: 202 });
+}
+
+/** A fetch that answers every request with `answer` (a function of the attempt), and records what was sent. */
+function answering(answer) {
 	const sent = [];
-	const answers = [QUOTE, envelope];
-	const client = cloud(async (url, init) => {
-		sent.push({ url: String(url), body: JSON.parse(init.body) });
-		return Response.json(answers.shift());
+	const fetch = async (url, init) => {
+		sent.push({ url: String(url), body: init?.body === undefined ? undefined : JSON.parse(init.body) });
+		return answer(sent.length);
+	};
+	return { sent, fetch };
+}
+
+test('the answer says what pays for a job and what it reserves while it runs', async () => {
+	let { sent, fetch } = answering(() => queued('video', 'plan', { unit: 'minute', units: 12 }, 720));
+	const job = await cloud(fetch).createJob({ sourceUri: 'r2://scratch/org/clip.mp4', model: 'pii-video@2026.12', maxDurationSec: 720 });
+	assert.deepEqual(sent[0].body, {
+		models: ['pii-video'],
+		model_versions: { 'pii-video': '2026.12' },
+		media_kind: 'video',
+		source_uri: 'r2://scratch/org/clip.mp4',
+		output: 'both',
+		max_duration_sec: 720
 	});
-	const quote = await client.createQuote({ requestId: 'quote-request-0001', mediaKind: 'video', model: 'pii-video@2026.12', durationSec: 720 });
-	assert.equal(quote.max_hold_usd, 8.4);
-	const accept = acceptQuote(quote, { consent: true, ceilingUsd: quote.max_hold_usd });
-	const created = await client.createJob({ sourceUri: 'r2://scratch/org/clip.mp4', model: 'pii-video', accept });
-	assert.equal(sent[0].url, `${BASE}/v1/quotes`);
-	assert.deepEqual(sent[0].body, { request_id: 'quote-request-0001', media_kind: 'video', models: ['pii-video@2026.12'], duration_sec: 720 });
-	assert.deepEqual(sent[1].body.accept, { quote_id: QUOTE.quote_id, consent: true, ceiling_usd: 8.4 });
-	assert.deepEqual([created.quote_id, created.ceiling_usd, created.hold_usd], [QUOTE.quote_id, 8.4, 8.4]);
+	assert.deepEqual([job.funding, job.watermark, job.max_duration_sec], ['plan', false, 720]);
+	assert.deepEqual(job.reserved, { unit: 'minute', units: 12 });
+	({ sent, fetch } = answering(() => queued('document', 'sandbox', { unit: 'scan', units: 1 }, null)));
+	const scan = await cloud(fetch).createJob({ sourceUri: 'r2://scratch/org/input.pdf', model: 'doc-redact', sandbox: true });
+	assert.equal(sent[0].body.sandbox, true);
+	assert.deepEqual([scan.funding, scan.watermark, scan.max_duration_sec], ['sandbox', true, null]);
+	assert.deepEqual(scan.reserved, { unit: 'scan', units: 1 });
 });
 
-test('consent is never implied, and the four-hour cap and other bounds are said before sending', async () => {
-	for (const consent of [false, undefined, 1, 'yes']) {
-		assert.throws(() => acceptQuote(QUOTE, { consent, ceilingUsd: 8.4 }), ValidationError, String(consent));
+test('a job read back states no envelope, and a malformed reservation is no answer', async () => {
+	const job = await cloud(async () => Response.json(await cloudJob())).getJob('job_0000000000000001');
+	assert.deepEqual([job.funding, job.watermark, job.max_duration_sec, job.reserved], [undefined, undefined, undefined, undefined]);
+	for (const reserved of [{ unit: 'scan' }, { unit: 'scan', units: '1' }, { unit: 1, units: 1 }]) {
+		const { fetch } = answering(() => queued('document', 'pack', reserved, null));
+		await assert.rejects(cloud(fetch).createJob({ sourceUri: 'r2://scratch/org/input.pdf', model: 'doc-redact' }), /Malformed batch job response envelope/, JSON.stringify(reserved));
 	}
-	for (const ceilingUsd of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '8.4', true]) {
-		assert.throws(() => acceptQuote(QUOTE, { consent: true, ceilingUsd }), ValidationError, String(ceilingUsd));
+});
+
+test('no quote and no consent are left to send', () => {
+	for (const retired of ['acceptQuote', 'Quote', 'QuoteLine', 'Accept']) assert.equal(retired in sdk, false, retired);
+	assert.equal('createQuote' in MilliframeClient.prototype, false);
+});
+
+test('a refused job says how far short it is', async () => {
+	const planShort = {
+		error: 'allowance_exhausted',
+		message: 'This job may use 240 minutes of media and the plan has 12.5 left this month.',
+		unit: 'media_minutes',
+		needed: 240,
+		plan_left: 12.5,
+		packs_left: 0,
+		resets_on: '2027-01-01'
+	};
+	const packsShort = { error: 'units_exhausted', message: 'Add a pack.', unit: 'scans', needed: 1, packs_left: 0 };
+	const malformed = { error: 'allowance_exhausted', message: 'Short.', needed: '240', plan_left: true, unit: 7 };
+	for (const [body, members] of [
+		[planShort, ['media_minutes', 240, 12.5, 0, '2027-01-01']],
+		[packsShort, ['scans', 1, undefined, 0, undefined]],
+		[malformed, [undefined, undefined, undefined, undefined, undefined]]
+	]) {
+		const { sent, fetch } = answering(() => Response.json(body, { status: 402 }));
+		const client = new MilliframeClient({ apiKey: 'test-key', baseUrl: BASE, maxRetries: 2, retryBackoffMs: 1, fetch });
+		const err = await client.createJob({ sourceUri: 'r2://scratch/a.mp4', model: 'pii-video', idempotencyKey: 'idem-0000-0001' }).catch((caught) => caught);
+		assert.ok(err instanceof PaymentRequiredError, body.error);
+		assert.equal(sent.length, 1, 'a 402 is never asked again');
+		assert.deepEqual([err.statusCode, err.code], [402, body.error]);
+		assert.deepEqual([err.unit, err.needed, err.planLeft, err.packsLeft, err.resetsOn], members, body.error);
 	}
+});
+
+test('a used-up Sandbox month is not asked again, a full house of jobs is', async () => {
+	const month = { error: 'sandbox_quota_exceeded', message: "This month's free scans are used.", resets_on: '2027-01-01' };
+	const busy = { error: 'concurrency_limit', message: '1 job(s) are running.', limit: 1, in_flight: 1 };
+	for (const [body, asked] of [[month, 1], [busy, 3]]) {
+		const { sent, fetch } = answering(() => Response.json(body, { status: 429 }));
+		const client = new MilliframeClient({ apiKey: 'test-key', baseUrl: BASE, maxRetries: 2, retryBackoffMs: 1, fetch });
+		const err = await client.createJob({ sourceUri: 'r2://scratch/a.pdf', model: 'doc-redact', idempotencyKey: 'idem-0000-0002' }).catch((caught) => caught);
+		assert.ok(err instanceof RateLimitError, body.error);
+		assert.equal(sent.length, asked, body.error);
+		assert.equal(err.code, body.error);
+	}
+});
+
+test('the four-hour cap and the other bounds are said before sending', async () => {
 	const { sent, fetch } = noRequest();
 	const client = cloud(fetch);
-	await assert.rejects(client.createJob({ sourceUri: 'r2://scratch/a.mp4', model: 'pii-video', accept: { quote_id: 'q', ceiling_usd: 1 } }), ValidationError);
 	for (const bounds of [{ maxDurationSec: 14401 }, { maxDurationSec: 0 }, { outputTtlSec: 78001 }, { outputTtlSec: 60 }, { chunkSec: 301 }]) {
 		await assert.rejects(client.createJob({ sourceUri: 'r2://scratch/a.mp4', model: 'pii-video', ...bounds }), ValidationError, JSON.stringify(bounds));
 	}
-	await assert.rejects(client.createQuote({ requestId: 'quote-request-0001', mediaKind: 'video', model: 'pii-video', durationSec: 14401 }), ValidationError);
-	await assert.rejects(client.createQuote({ requestId: 'quote-request-0001', mediaKind: 'video', model: 'pii-video' }), ValidationError);
-	await assert.rejects(client.createQuote({ requestId: 'quote-request-0001', mediaKind: 'document', model: 'doc-redact', durationSec: 10 }), ValidationError);
-	await assert.rejects(client.createQuote({ requestId: 'short', mediaKind: 'document', model: 'doc-redact' }), ValidationError);
-	await assert.rejects(
-		MilliframeClient.fromLocalServer().analyze({ data: INPUT, model: 'doc-redact', accept: { quote_id: 'q', consent: true, ceiling_usd: 1 } }),
-		ValidationError
-	);
+	// A patch of five digits is no pin the API takes.
+	await assert.rejects(client.createJob({ sourceUri: 'r2://scratch/a.mp4', model: 'pii-video@2026.12.12345' }), /version pin/);
 	assert.deepEqual(sent, []);
+});
+
+test('a 3D asset is a media kind of its own', async () => {
+	const { sent, fetch } = answering(() => queued('3d', 'pack', { unit: 'scan', units: 1 }, null));
+	const job = await cloud(fetch).createJob({ sourceUri: 'r2://scratch/org/scene.usdz', model: 'hand-pose-3d', mediaKind: '3d' });
+	assert.equal(sent[0].body.media_kind, '3d');
+	assert.deepEqual([job.media_kind, job.funding, job.reserved.unit], ['3d', 'pack', 'scan']);
 });

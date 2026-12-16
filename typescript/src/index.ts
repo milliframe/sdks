@@ -27,7 +27,6 @@ export {
 
 export {
 	MAX_MEDIA_DURATION_SEC,
-	type Accept,
 	type Analysis,
 	type AnalysisMode,
 	type AnalyzeOptions,
@@ -36,7 +35,6 @@ export {
 	type ClientOptions,
 	type ClientRuntime,
 	type CreateJobOptions,
-	type CreateQuoteOptions,
 	type CreateUploadOptions,
 	type CustodyReceipt,
 	type CustodyVerification,
@@ -44,6 +42,7 @@ export {
 	type DocForensicsOptions,
 	type DownloadOutputOptions,
 	type EventArtifacts,
+	type Funding,
 	type InferenceEvent,
 	type JobArtifacts,
 	type JobBilling,
@@ -57,15 +56,15 @@ export {
 	type Payload,
 	type PayloadOption,
 	type PiiVideoOptions,
-	type Quote,
-	type QuoteLine,
 	type ReasonCode,
 	type ReasonLayer,
 	type ReasonSeverity,
+	type Reserved,
 	type SpanFlag,
 	type Status,
 	type StatusOptions,
 	type StatusResult,
+	type Unit,
 	type UploadBytesOptions,
 	type UploadTarget,
 	type UsableSpan,
@@ -73,7 +72,7 @@ export {
 	type WaitForJobOptions
 } from './types.js';
 
-export { MilliframeClient, acceptQuote, status } from './client.js';
+export { MilliframeClient, status } from './client.js';
 
 export {
 	CLOUD_SIGNER_PREFIX,

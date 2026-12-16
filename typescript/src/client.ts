@@ -7,14 +7,12 @@ import {
 	LocalRuntimeError,
 	MilliframeError,
 	RateLimitError,
-	ServiceUnavailableError,
 	ValidationError,
 	VerificationError,
 	apiErrorFromResponse
 } from './errors.js';
 import {
 	MAX_MEDIA_DURATION_SEC,
-	type Accept,
 	type Analysis,
 	type AnalyzeOptions,
 	type AnalyzeResult,
@@ -22,10 +20,10 @@ import {
 	type ClientOptions,
 	type ClientRuntime,
 	type CreateJobOptions,
-	type CreateQuoteOptions,
 	type CreateUploadOptions,
 	type CustodyReceipt,
 	type DownloadOutputOptions,
+	type Funding,
 	type InferenceEvent,
 	type LocalAnalyzeAdapter,
 	type AnalysisMode,
@@ -33,7 +31,7 @@ import {
 	type OutputMode,
 	type Payload,
 	type PayloadOption,
-	type Quote,
+	type Reserved,
 	type Status,
 	type StatusOptions,
 	type StatusResult,
@@ -53,6 +51,11 @@ import { canonicalJson, computeParamsSha256, sha256Bytes, toArrayBuffer, verifyC
 import { BASE_URL, LOCAL_SERVER_URL } from './version.js';
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+/**
+ * Refusals that are a state, not a blip: the hosted API is not open, or the Sandbox's month is used up. Asking again in
+ * a second changes nothing, so a request that could be retried is not.
+ */
+const LASTING_CODES = new Set(['not_open', 'sandbox_quota_exceeded']);
 /** The host a request over a Unix socket names: the socket, not the name, decides where it goes. */
 const UNIX_SOCKET_BASE_URL = 'http://localhost';
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.avi', '.webm', '.m4v', '.ts', '.mts', '.m2ts', '.mpg', '.mpeg']);
@@ -412,38 +415,6 @@ function checkBounds(label: string, value: number | undefined, low: number, high
 	}
 }
 
-function checkPositive(label: string, value: unknown, high: number): void {
-	if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > high) {
-		throw new ValidationError(`${label} must be a number above 0 and at most ${high}.`, { code: 'invalid_request' });
-	}
-}
-
-/**
- * Agree to a quote: `acceptQuote(quote, { consent: true, ceilingUsd })`, the most the job may hold and so cost, in US
- * dollars. Consent is given in so many words, never implied by a default. Agreeing to the quote as it stands is
- * `ceilingUsd: quote.max_hold_usd`; a job whose hold would be more than the ceiling is refused (402 `ceiling_exceeded`)
- * and holds nothing. Pass the result to `createJob({ accept })` or `analyze({ accept })`.
- */
-export function acceptQuote(quote: Pick<Quote, 'quote_id'>, options: { consent: true; ceilingUsd: number }): Accept {
-	if (options?.consent !== true) {
-		throw new ValidationError('Consent to a quote is given as consent: true, in so many words.', { code: 'invalid_request' });
-	}
-	if (typeof quote?.quote_id !== 'string' || quote.quote_id.length === 0) {
-		throw new ValidationError('quote_id must name the quote agreed to.', { code: 'invalid_request' });
-	}
-	checkPositive('ceilingUsd', options.ceilingUsd, Number.MAX_VALUE);
-	return { quote_id: quote.quote_id, consent: true, ceiling_usd: options.ceilingUsd };
-}
-
-/** `accept` as the API reads it, from a caller's own object as much as from `acceptQuote`. */
-function acceptMember(accept: Accept): Accept {
-	const stated = accept as unknown as Record<string, unknown>;
-	if (stated === null || typeof stated !== 'object' || Array.isArray(stated)) {
-		throw new ValidationError('accept is acceptQuote(quote, { consent: true, ceilingUsd }).', { code: 'invalid_request' });
-	}
-	return acceptQuote({ quote_id: stated.quote_id as string }, { consent: stated.consent as true, ceilingUsd: stated.ceiling_usd as number });
-}
-
 /** Why downloaded audit-certificate bytes are not the job's own receipt (the API serves the same object), or null. */
 function certificateProblem(bytes: Uint8Array, receipt: CustodyReceipt): string | null {
 	let stated: unknown;
@@ -686,8 +657,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 
 			const rawText = await response.text();
 			const err = apiErrorFromResponse(response.status, rawText, url, response.headers);
-			// `not_open` is a state of the service, not a blip: asking again in a second changes nothing.
-			const transient = !(err instanceof ServiceUnavailableError && err.code === 'not_open');
+			const transient = !(err instanceof ApiError && err.code !== undefined && LASTING_CODES.has(err.code));
 			if (options.retryable && transient && attempt + 1 < attempts && RETRYABLE_STATUSES.has(response.status)) {
 				const retryDelayMs =
 					err instanceof RateLimitError && err.retryAfterSec !== undefined
@@ -795,8 +765,17 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		};
 	}
 
-	/** Query `GET /health` on the configured endpoint. */
+	/**
+	 * Query `GET /health` on a self-hosted server (or the mounted pack's readiness for `browser_wasm`). The Cloud API
+	 * serves no such route: on `runtime: 'cloud'` this throws `ValidationError` before anything is sent, and `status()`
+	 * says whether the Cloud API is open.
+	 */
 	async health(): Promise<Record<string, unknown>> {
+		if (this.runtime === 'cloud') {
+			throw new ValidationError('health() asks a self-hosted server; the Cloud API has no /health. status() says whether it is open.', {
+				code: 'invalid_request'
+			});
+		}
 		if (this.runtime === 'browser_wasm') {
 			return { status: this.localAdapter ? 'ok' : 'unavailable', delivery_mode: 'browser_wasm' };
 		}
@@ -881,14 +860,18 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		if (obj.job && typeof obj.job === 'object' && !Array.isArray(obj.job)) {
 			if (!isBatchJob(obj.job)) throw new MilliframeError('Malformed batch job response envelope.');
 			const job = { ...(obj.job as BatchJob) };
-			if (typeof obj.funding === 'string') job.funding = obj.funding;
+			if (typeof obj.funding === 'string') job.funding = obj.funding as Funding;
 			if (typeof obj.watermark === 'boolean') job.watermark = obj.watermark;
 			if (typeof obj.max_duration_sec === 'number' || obj.max_duration_sec === null) {
 				job.max_duration_sec = obj.max_duration_sec;
 			}
-			if (typeof obj.quote_id === 'string' || obj.quote_id === null) job.quote_id = obj.quote_id;
-			if (typeof obj.ceiling_usd === 'number' || obj.ceiling_usd === null) job.ceiling_usd = obj.ceiling_usd;
-			if (typeof obj.hold_usd === 'number') job.hold_usd = obj.hold_usd;
+			if (obj.reserved !== null && typeof obj.reserved === 'object' && !Array.isArray(obj.reserved)) {
+				const reserved = obj.reserved as Record<string, unknown>;
+				if (typeof reserved.unit !== 'string' || typeof reserved.units !== 'number' || !Number.isFinite(reserved.units)) {
+					throw new MilliframeError('Malformed batch job response envelope.');
+				}
+				job.reserved = { ...reserved } as unknown as Reserved;
+			}
 			return job;
 		}
 		if (!isBatchJob(obj)) throw new MilliframeError('Malformed batch job response.');
@@ -896,60 +879,17 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	}
 
 	/**
-	 * Price one Cloud job before anything is uploaded, via `POST /v1/quotes`. Nothing is held. `requestId` (8 to 200
-	 * characters) is your own name for the quote: asking again with the same one and the same request answers with the
-	 * first quote. Video and audio state their length (`durationSec`, at most four hours, 14400 s) and may state their
-	 * frame rate (`sourceFps`); an image, a document or a 3D asset states neither. Agree with
-	 * `acceptQuote(quote, { consent: true, ceilingUsd })` and pass that to `createJob({ accept })`.
-	 */
-	async createQuote(options: CreateQuoteOptions): Promise<Quote> {
-		if (this.runtime !== 'cloud') {
-			throw new ValidationError("createQuote() requires runtime='cloud'.", { code: 'invalid_request' });
-		}
-		if (typeof options.requestId !== 'string' || options.requestId.length < 8 || options.requestId.length > 200) {
-			throw new ValidationError('requestId must be between 8 and 200 characters.', { code: 'invalid_idempotency_key' });
-		}
-		validateMediaKind(options.mediaKind);
-		const { models, modelVersions } = normalizeModels({ model: options.model, models: options.models, modelVersions: options.modelVersions });
-		const jsonBody: Record<string, unknown> = {
-			request_id: options.requestId,
-			media_kind: options.mediaKind,
-			models: models.map((model) => (modelVersions?.[model] !== undefined ? `${model}@${modelVersions[model]}` : model))
-		};
-		if (options.mediaKind === 'video' || options.mediaKind === 'audio') {
-			if (options.durationSec === undefined) {
-				throw new ValidationError(`A ${options.mediaKind} quote states the media's length: pass durationSec.`, { code: 'invalid_request' });
-			}
-			checkPositive('durationSec', options.durationSec, MAX_MEDIA_DURATION_SEC);
-			jsonBody.duration_sec = options.durationSec;
-			if (options.sourceFps !== undefined) {
-				checkPositive('sourceFps', options.sourceFps, 1000);
-				jsonBody.source_fps = options.sourceFps;
-			}
-		} else if (options.durationSec !== undefined || options.sourceFps !== undefined) {
-			throw new ValidationError(`A ${options.mediaKind} is metered by the scan: durationSec and sourceFps are for video and audio.`, {
-				code: 'invalid_request'
-			});
-		}
-		if (options.sandbox !== undefined) {
-			if (typeof options.sandbox !== 'boolean') {
-				throw new ValidationError('sandbox must be true or false.', { code: 'invalid_request' });
-			}
-			jsonBody.sandbox = options.sandbox;
-		}
-		// requestId makes asking again safe: the same request answers with the same quote.
-		const payload = await this.requestJson('POST', '/v1/quotes', { jsonBody, authenticated: true, retryable: true });
-		if (typeof payload !== 'object' || payload === null || Array.isArray(payload) || typeof (payload as Record<string, unknown>).quote_id !== 'string') {
-			throw new MilliframeError('POST /v1/quotes returned an unexpected payload.');
-		}
-		return payload as Quote;
-	}
-
-	/**
-	 * Queue a Cloud batch job via `POST /v1/analyze`. A job that is not free needs the caller's consent to its price:
-	 * `accept: acceptQuote(quote, { consent: true, ceilingUsd })` from `createQuote`. Without it the API refuses the job
-	 * (422 `quote_required`); a Sandbox job needs none. `maxDurationSec` is at most four hours of media (14400 s) and
-	 * `outputTtlSec` 3600 to 78000 s, as the API holds them.
+	 * Queue a Cloud batch job via `POST /v1/analyze`, from a `sourceUri` or from `data`, which is uploaded first
+	 * (`POST /v1/uploads`, then a direct `PUT`).
+	 *
+	 * Nothing is charged per job: a job draws on minutes of media (video, audio) or scans (an image, a document, a 3D
+	 * asset) that were included or bought before. It runs on the minutes and scans the plan includes this month, then
+	 * on unit packs; with no plan, on the packs bought of its unit; with neither, or when asked (`sandbox: true`), in
+	 * the free, watermarked Sandbox. The answer says which (`job.funding`) and what the job reserves while it runs
+	 * (`job.reserved`): one scan, or the minutes of `maxDurationSec`, four hours (14400 s) when none is stated, so state
+	 * it to reserve less. A job none of them can cover is refused before it runs: `PaymentRequiredError`, whose
+	 * members say how far short it is, or `RateLimitError` (`sandbox_quota_exceeded`) once the Sandbox's month is used
+	 * up. `outputTtlSec` is 3600 to 78000 s.
 	 */
 	async createJob(options: CreateJobOptions): Promise<BatchJob> {
 		if (this.runtime !== 'cloud') {
@@ -972,7 +912,6 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		checkBounds('chunkSec', options.chunkSec, 5, 300);
 		checkBounds('outputTtlSec', options.outputTtlSec, 3600, 78000);
 		checkBounds('maxDurationSec', options.maxDurationSec, 1, MAX_MEDIA_DURATION_SEC);
-		const accept = options.accept === undefined ? undefined : acceptMember(options.accept);
 
 		if (options.modelOptions) {
 			const modelSet = new Set(models);
@@ -1024,7 +963,6 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		if (options.webhookUrl !== undefined) jsonBody.webhook_url = options.webhookUrl;
 		if (options.maxDurationSec !== undefined) jsonBody.max_duration_sec = options.maxDurationSec;
 		if (options.sandbox !== undefined) jsonBody.sandbox = options.sandbox;
-		if (accept !== undefined) jsonBody.accept = accept;
 
 		const extraHeaders: Record<string, string> = {};
 		if (options.idempotencyKey !== undefined) {
@@ -1294,9 +1232,9 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	 * Every event is held to what it says before it is returned (`semantics`): `ok` is the boolean its verdict fixes, a
 	 * refusal hands nothing on and recommends no release, no output is the input's own digest. An event from a
 	 * self-hosted server or a browser pack that carries a receipt is held to it as well: its digest, its result, the
-	 * input sent and, from a server, the request sent (its JSON answer binds `output` json). A Cloud job that is not free
-	 * carries `accept: acceptQuote(quote, { consent: true, ceilingUsd })` (`createQuote`). Anything that does not hold
-	 * throws `VerificationError` in place of a result.
+	 * input sent and, from a server, the request sent (its JSON answer binds `output` json). Anything that does not hold
+	 * throws `VerificationError` in place of a result. What pays for a Cloud job, and what it reserves while it runs,
+	 * are as `createJob` says.
 	 *
 	 * `payload: true` (a self-hosted server) answers with an `Analysis`: the event, and what a pack handed on in place
 	 * of the input (doc-redact's redacted PDF, agent-payload-cdr's sanitized message) as a `Payload`, or `null` where
@@ -1317,11 +1255,6 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			throw new ValidationError('payload must be true or false.', { code: 'invalid_request' });
 		}
 		const payload = options.payload === true;
-		if (options.accept !== undefined && this.runtime !== 'cloud') {
-			throw new ValidationError('accept is consent to a Cloud quote; a self-hosted server and a browser pack charge nothing.', {
-				code: 'invalid_request'
-			});
-		}
 
 		if (this.runtime === 'browser_wasm') {
 			if (!this.localAdapter) {

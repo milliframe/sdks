@@ -10,12 +10,12 @@ from typing import Any, Mapping, Sequence
 from .errors import ValidationError
 
 _MODEL_ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-_VERSION_RE = re.compile(r"^(latest-stable|[0-9]{4}\.[0-9]{2}(\.[0-9]+)?)$")
+#: A pack's CalVer pin as the API takes one: ``YYYY.MM``, ``YYYY.MM.PATCH`` (a patch of one to four digits) or
+#: ``latest-stable``.
+_VERSION_RE = re.compile(r"^(latest-stable|[0-9]{4}\.[0-9]{2}(\.[0-9]{1,4})?)$")
 _VALID_MODES = ("enforce", "shadow")
 _VALID_OUTPUTS = ("media", "json", "both")
 _VALID_MEDIA_KINDS = ("video", "audio", "image", "document", "3d")
-#: Media metered by the minute: a quote states their length, and a job's hold covers at most four hours of it.
-_TIMED_MEDIA_KINDS = ("video", "audio")
 #: The hosted media cap: four hours of video or audio a job, in seconds.
 MAX_MEDIA_DURATION_SEC = 14400
 
@@ -454,7 +454,9 @@ class UploadTarget:
 
 @dataclass(frozen=True)
 class JobBilling:
-    """Metered Cloud billing summary for a completed batch job."""
+    """What a completed Cloud job used: ``billable_units`` of its ``billing_unit``, ``"minute"`` (video, audio) or
+    ``"scan"``, counted against what paid for it (:attr:`BatchJob.funding`). Nothing is charged per job, so
+    ``billed_usd`` is ``0.0``: it stays for the shape of the job record."""
 
     billing_unit: str
     billable_units: float
@@ -523,6 +525,25 @@ class JobError:
 
 
 @dataclass(frozen=True)
+class Reserved:
+    """What a Cloud job reserves while it runs, as ``POST /v1/analyze`` answers it: one scan, or minutes of media."""
+
+    #: ``"scan"`` (an image, a document or a 3D asset) or ``"minute"`` (video, audio).
+    unit: str
+    #: How many: ``1`` scan, or the minutes of the job's ``max_duration_sec``.
+    units: float
+    raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Reserved:
+        obj = _require_dict(dict(data), "Reserved")
+        unit, units = obj.get("unit"), _float_or_none(obj.get("units"))
+        if not isinstance(unit, str) or units is None or not math.isfinite(units):
+            raise ValueError("Reserved states a unit and a number of units.")
+        return cls(unit=unit, units=units, raw=obj)
+
+
+@dataclass(frozen=True)
 class BatchJob:
     """Async batch job returned by ``POST /v1/analyze`` and ``GET /v1/jobs/{job_id}``."""
 
@@ -548,15 +569,17 @@ class BatchJob:
     artifacts: JobArtifacts | None = None
     custody: CustodyReceipt | None = None
     error: JobError | None = None
+    #: What pays for the job: ``"sandbox"`` (free, its outputs watermarked), ``"plan"`` (the minutes and scans a plan
+    #: includes each month) or ``"pack"`` (unit packs bought before). ``POST /v1/analyze``'s answer states it, and this
+    #: and the three members below; a job read back with ``get_job`` or ``list_jobs`` states none of them (``None``).
     funding: str | None = None
+    #: Whether the job's outputs carry the Sandbox's watermark.
     watermark: bool | None = None
+    #: The most media a video or audio job runs on, in seconds: the cap it was queued under, which the Sandbox may set
+    #: below what was asked; ``None`` for a scan.
     max_duration_sec: int | None = None
-    #: The quote the job was admitted under (``POST /v1/analyze``'s answer); ``None`` on a Sandbox job.
-    quote_id: str | None = None
-    #: The ceiling the caller agreed to (``accept.ceiling_usd``); ``None`` on a Sandbox job.
-    ceiling_usd: float | None = None
-    #: What the job holds against its funding, never more than ``ceiling_usd``; zero on a Sandbox job.
-    hold_usd: float | None = None
+    #: What the job reserves of what pays for it while it runs: one scan, or the minutes of ``max_duration_sec``.
+    reserved: Reserved | None = None
     raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -609,118 +632,9 @@ class BatchJob:
             funding=_str_or_none(env.get("funding")),
             watermark=env["watermark"] if isinstance(env.get("watermark"), bool) else None,
             max_duration_sec=_int_or_none(env.get("max_duration_sec")),
-            quote_id=_str_or_none(env.get("quote_id")),
-            ceiling_usd=_float_or_none(env.get("ceiling_usd")),
-            hold_usd=_float_or_none(env.get("hold_usd")),
+            reserved=Reserved.from_dict(env["reserved"]) if isinstance(env.get("reserved"), Mapping) else None,
             raw=obj,
         )
-
-
-def _positive_usd(value: Any, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        raise ValidationError(f"{label} must be a positive number of US dollars.", code="invalid_request")
-    return float(value)
-
-
-@dataclass(frozen=True)
-class Accept:
-    """Consent to one quote, sent with the job that spends it (``POST /v1/analyze``'s ``accept``).
-
-    Made by :meth:`Quote.accept`: consent is given in so many words, never implied by a default.
-    """
-
-    quote_id: str
-    consent: bool
-    ceiling_usd: float
-
-    def __post_init__(self) -> None:
-        if self.consent is not True:
-            raise ValidationError("Consent to a quote is given as consent=True, in so many words.", code="invalid_request")
-        if not isinstance(self.quote_id, str) or not self.quote_id:
-            raise ValidationError("quote_id must name the quote agreed to.", code="invalid_request")
-        _positive_usd(self.ceiling_usd, "ceiling")
-
-    def to_dict(self) -> dict[str, Any]:
-        """The ``accept`` member as the API reads it."""
-        return {"quote_id": self.quote_id, "consent": True, "ceiling_usd": self.ceiling_usd}
-
-
-@dataclass(frozen=True)
-class QuoteLine:
-    """What one pack adds to a quote's expected charge."""
-
-    model: str
-    rate_usd: float
-    amount_usd: float
-    raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> QuoteLine:
-        obj = _require_dict(dict(data), "QuoteLine")
-        return cls(model=str(obj["model"]), rate_usd=float(obj["rate_usd"]), amount_usd=float(obj["amount_usd"]), raw=obj)
-
-
-@dataclass(frozen=True)
-class Quote:
-    """The price of one Cloud job before anything is uploaded (``POST /v1/quotes``). It holds nothing.
-
-    ``expected_usd`` is what the job is expected to cost as described; ``max_hold_usd`` is the most it can hold, and so
-    the most it can cost. Agree to it with :meth:`accept` and pass that to ``create_job(..., accept=...)``.
-    """
-
-    quote_id: str
-    request_id: str
-    media_kind: str
-    models: tuple[str, ...]
-    funding: str
-    watermark: bool
-    unit: str
-    units: float
-    lines: tuple[QuoteLine, ...]
-    expected_usd: float
-    max_hold_usd: float
-    max_duration_sec: int | None
-    available_usd: float
-    smallest_purchase_usd: float | None
-    residual_usd: float | None
-    created_at: str
-    expires_at: str
-    raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> Quote:
-        obj = _require_dict(dict(data), "Quote")
-        return cls(
-            quote_id=str(obj["quote_id"]),
-            request_id=str(obj["request_id"]),
-            media_kind=str(obj["media_kind"]),
-            models=tuple(str(model) for model in obj["models"]),
-            funding=str(obj["funding"]),
-            watermark=bool(obj["watermark"]),
-            unit=str(obj["unit"]),
-            units=float(obj["units"]),
-            lines=tuple(QuoteLine.from_dict(line) for line in obj["lines"]),
-            expected_usd=float(obj["expected_usd"]),
-            max_hold_usd=float(obj["max_hold_usd"]),
-            max_duration_sec=_int_or_none(obj.get("max_duration_sec")),
-            available_usd=float(obj["available_usd"]),
-            smallest_purchase_usd=_float_or_none(obj.get("smallest_purchase_usd")),
-            residual_usd=_float_or_none(obj.get("residual_usd")),
-            created_at=str(obj["created_at"]),
-            expires_at=str(obj["expires_at"]),
-            raw=obj,
-        )
-
-    @property
-    def is_free(self) -> bool:
-        """A Sandbox quote: free and watermarked, and a job under it needs no consent."""
-        return self.funding == "sandbox"
-
-    def accept(self, *, consent: bool, ceiling: float) -> Accept:
-        """Agree to this quote: ``accept(consent=True, ceiling=...)``, the most the job may hold and so cost, in US
-        dollars. Agreeing to the quote as it stands is ``ceiling=quote.max_hold_usd``; a job whose hold would be more
-        than the ceiling is refused (402 ``ceiling_exceeded``) and holds nothing."""
-        return Accept(quote_id=self.quote_id, consent=consent, ceiling_usd=_positive_usd(ceiling, "ceiling"))
 
 
 @dataclass(frozen=True)

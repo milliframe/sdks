@@ -39,6 +39,13 @@ export type SpanFlag =
 
 export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed' | 'expired';
 export type ClientRuntime = 'cloud' | 'self_hosted' | 'browser_wasm';
+/**
+ * What pays for a Cloud job: the free Sandbox (its outputs watermarked), the minutes and scans a plan includes each
+ * month, or unit packs bought before. Nothing is charged per job.
+ */
+export type Funding = 'sandbox' | 'plan' | 'pack';
+/** What hosted use is counted in: minutes of media (video, audio) or scans (an image, a document, a 3D asset). */
+export type Unit = 'media_minutes' | 'scans';
 
 /** What `analyze()` gives back on each runtime: a Cloud batch job, or the finished event of a self-hosted server or a browser pack. */
 export type AnalyzeResult<R extends ClientRuntime> = R extends 'cloud' ? BatchJob : InferenceEvent;
@@ -205,6 +212,10 @@ export interface UploadTarget {
 	source_uri: string;
 }
 
+/**
+ * What a completed Cloud job used: `billable_units` of its `billing_unit`, counted against what paid for it (`funding`).
+ * Nothing is charged per job, so `billed_usd` is `0`: it stays for the shape of the job record.
+ */
 export interface JobBilling {
 	billing_unit: 'minute' | 'scan';
 	billable_units: number;
@@ -226,6 +237,14 @@ export interface JobError {
 	code: string;
 	message: string;
 	retryable?: boolean;
+}
+
+/** What a Cloud job reserves while it runs, as `POST /v1/analyze` answers it: one scan, or minutes of media. */
+export interface Reserved {
+	/** `'scan'` (an image, a document or a 3D asset) or `'minute'` (video, audio). */
+	unit: 'scan' | 'minute';
+	/** How many: `1` scan, or the minutes of the job's `max_duration_sec`. */
+	units: number;
 }
 
 /** Async Cloud batch job returned by `POST /v1/analyze` and `GET /v1/jobs/{job_id}`. */
@@ -252,69 +271,20 @@ export interface BatchJob {
 	artifacts?: JobArtifacts | null;
 	custody?: CustodyReceipt | null;
 	error?: JobError | null;
-	/** Optional submission envelope metadata echoed on creation. */
-	funding?: string;
+	/**
+	 * What pays for the job. `POST /v1/analyze`'s answer states it, and the three members below; a job read back with
+	 * `getJob` or `listJobs` states none of them.
+	 */
+	funding?: Funding;
+	/** Whether the job's outputs carry the Sandbox's watermark. */
 	watermark?: boolean;
+	/**
+	 * The most media a video or audio job runs on, in seconds: the cap it was queued under, which the Sandbox may set
+	 * below what was asked; `null` for a scan.
+	 */
 	max_duration_sec?: number | null;
-	/** The quote the job was admitted under (`POST /v1/analyze`'s answer); `null` on a Sandbox job. */
-	quote_id?: string | null;
-	/** The ceiling the caller agreed to (`accept.ceiling_usd`); `null` on a Sandbox job. */
-	ceiling_usd?: number | null;
-	/** What the job holds against its funding, never more than `ceiling_usd`; zero on a Sandbox job. */
-	hold_usd?: number;
-}
-
-/** What one pack adds to a quote's expected charge. */
-export interface QuoteLine {
-	model: string;
-	rate_usd: number;
-	amount_usd: number;
-}
-
-/**
- * The price of one Cloud job before anything is uploaded (`POST /v1/quotes`). It holds nothing. `expected_usd` is what
- * the job is expected to cost as described; `max_hold_usd` is the most it can hold, and so the most it can cost. Agree
- * to it with `acceptQuote(quote, { consent: true, ceilingUsd })` and pass that to `createJob({ accept })`.
- */
-export interface Quote {
-	quote_id: string;
-	request_id: string;
-	media_kind: MediaKind;
-	models: string[];
-	funding: 'sandbox' | 'credits' | 'plan';
-	watermark: boolean;
-	unit: 'minute' | 'scan';
-	units: number;
-	lines: QuoteLine[];
-	expected_usd: number;
-	max_hold_usd: number;
-	max_duration_sec: number | null;
-	available_usd: number;
-	smallest_purchase_usd: number | null;
-	residual_usd: number | null;
-	created_at: string;
-	expires_at: string;
-}
-
-/** Consent to one quote, sent with the job that spends it (`POST /v1/analyze`'s `accept`): never implied by a default. */
-export interface Accept {
-	quote_id: string;
-	consent: true;
-	ceiling_usd: number;
-}
-
-export interface CreateQuoteOptions {
-	/** Your own name for the quote, 8 to 200 characters: the same name and request answers with the first quote. */
-	requestId: string;
-	mediaKind: MediaKind;
-	model?: string;
-	models?: string[];
-	modelVersions?: Record<string, string>;
-	/** Video and audio: the media's length, at most four hours (14400 s). */
-	durationSec?: number;
-	/** Video: the frame rate as you measured it. */
-	sourceFps?: number;
-	sandbox?: boolean;
+	/** What the job reserves of what pays for it while it runs: one scan, or the minutes of `max_duration_sec`. */
+	reserved?: Reserved;
 }
 
 /** Result of offline chain-of-custody digest and artifact hash verification. */
@@ -396,14 +366,14 @@ export interface CreateJobOptions {
 	chunkSec?: number;
 	outputTtlSec?: number;
 	webhookUrl?: string;
+	/**
+	 * The most media a video or audio job runs on, in seconds, at most four hours (14400 s): the job reserves its minutes
+	 * while it runs, four hours when none is stated.
+	 */
 	maxDurationSec?: number;
+	/** Run in the free, watermarked Sandbox, whatever else could pay for the job. */
 	sandbox?: boolean;
 	idempotencyKey?: string;
-	/**
-	 * Consent to the job's price (`acceptQuote(quote, { consent: true, ceilingUsd })`): a job that is not free is refused
-	 * without it (422 `quote_required`); a Sandbox job needs none.
-	 */
-	accept?: Accept;
 }
 
 export interface WaitForJobOptions {
@@ -439,7 +409,8 @@ export interface PayloadOption {
 }
 
 const MODEL_ID_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
-const VERSION_RE = /^(latest-stable|[0-9]{4}\.[0-9]{2}(\.[0-9]+)?)$/;
+/** A pack's CalVer pin as the API takes one: `YYYY.MM`, `YYYY.MM.PATCH` (a patch of one to four digits) or `latest-stable`. */
+const VERSION_RE = /^(latest-stable|[0-9]{4}\.[0-9]{2}(\.[0-9]{1,4})?)$/;
 const VALID_MODES: readonly AnalysisMode[] = ['enforce', 'shadow'];
 const VALID_OUTPUTS: readonly OutputMode[] = ['media', 'json', 'both'];
 const VALID_MEDIA_KINDS: readonly MediaKind[] = ['video', 'audio', 'image', 'document', '3d'];

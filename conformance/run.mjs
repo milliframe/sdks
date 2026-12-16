@@ -1,14 +1,11 @@
-// The TypeScript half of `make conformance` (conformance/run.py drives it): reads the plan on standard input, runs each
-// item through this checkout's built SDK (typescript/dist) exactly as run.py runs it through the Python SDK, and
-// writes each outcome, by item, on standard output. It reads the mounted files the plan names and writes nothing.
+// The TypeScript half of the contracts part of `make conformance` (conformance/run.py drives it): reads the plan on
+// standard input, runs each item through this checkout's built SDK (typescript/dist) exactly as run.py runs it through
+// the Python SDK, and writes each outcome, by item, on standard output. It reads the mounted files the plan names and
+// writes nothing. The API part has a runner of its own (conformance/api.mjs).
 import { readFileSync } from 'node:fs';
 
 const sdk = await import(new URL('../typescript/dist/index.js', import.meta.url));
 const {
-	ApiError,
-	MilliframeClient,
-	MilliframeError,
-	ValidationError,
 	canonicalJson,
 	computeCustodyDigest,
 	computeParamsSha256,
@@ -81,135 +78,6 @@ async function paramsVector(vector) {
 	return outcome(true, [], { params: stated === vector.params_sha256 });
 }
 
-/** A request body without the members it leaves unsaid (null, an empty options map). */
-function dropped(body) {
-	return Object.fromEntries(
-		Object.entries(body).filter(([name, value]) => value !== null && value !== undefined && !(name === 'model_options' && JSON.stringify(value) === '{}'))
-	);
-}
-
-/** As run.py's normalized_request: an analyze request's packs as ids with their pins apart, output both by default. */
-function normalizedRequest(route, body) {
-	if (body === null || typeof body !== 'object' || Array.isArray(body)) return body;
-	const out = dropped(body);
-	if (route === 'POST /v1/analyze') {
-		const entries = out.models ?? (out.model !== undefined ? [out.model] : []);
-		delete out.models;
-		delete out.model;
-		const versions = { ...(out.model_versions ?? {}) };
-		delete out.model_versions;
-		const ids = [];
-		for (const entry of entries) {
-			const [name, ...rest] = String(entry).split('@');
-			ids.push(name);
-			if (rest.length > 0) versions[name] = rest.join('@');
-		}
-		out.models = ids;
-		if (Object.keys(versions).length > 0) out.model_versions = versions;
-		out.output ??= 'both';
-	}
-	return out;
-}
-
-/** Deep equality of two JSON values, members in any order. */
-function same(left, right) {
-	if (left === right) return true;
-	if (typeof left === 'number' && typeof right === 'number') return left === right;
-	if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
-	if (Array.isArray(left) !== Array.isArray(right)) return false;
-	if (Array.isArray(left)) return left.length === right.length && left.every((item, index) => same(item, right[index]));
-	const keys = Object.keys(left).sort();
-	return same(keys, Object.keys(right).sort()) && keys.every((key) => same(left[key], right[key]));
-}
-
-function consoleCall(client, route, request) {
-	const stated = request !== null && typeof request === 'object' ? request : {};
-	switch (route) {
-		case 'GET /v1/status':
-			return () => client.status();
-		case 'POST /v1/uploads':
-			return () => client.createUpload({ filename: stated.filename, sizeBytes: stated.size_bytes, contentType: stated.content_type ?? undefined });
-		case 'POST /v1/quotes':
-			return () =>
-				client.createQuote({
-					requestId: stated.request_id,
-					mediaKind: stated.media_kind,
-					models: stated.models,
-					durationSec: stated.duration_sec ?? undefined,
-					sourceFps: stated.source_fps ?? undefined,
-					sandbox: stated.sandbox ?? undefined
-				});
-		case 'POST /v1/analyze': {
-			const names = {
-				source_uri: 'sourceUri',
-				media_kind: 'mediaKind',
-				model_versions: 'modelVersions',
-				model_options: 'modelOptions',
-				preset: 'preset',
-				output: 'output',
-				chunk_sec: 'chunkSec',
-				output_ttl_sec: 'outputTtlSec',
-				webhook_url: 'webhookUrl',
-				max_duration_sec: 'maxDurationSec',
-				sandbox: 'sandbox',
-				accept: 'accept'
-			};
-			const options = {};
-			for (const [wire, name] of Object.entries(names)) if (stated[wire] !== null && stated[wire] !== undefined) options[name] = stated[wire];
-			if ('models' in stated) options.models = stated.models;
-			else if ('model' in stated) options.model = stated.model;
-			return () => client.createJob(options);
-		}
-		case 'GET /v1/jobs/{job_id}/receipt':
-			return () => client.getReceipt('job_0000000000conformance');
-		case 'GET /v1/jobs/{job_id}':
-			return () => client.getJob('job_0000000000conformance');
-		case 'GET /v1/jobs':
-			return () => client.listJobs();
-		default:
-			throw new Error(`no call for ${route}`);
-	}
-}
-
-async function replayConsole(exchange) {
-	const { route, status, response } = exchange;
-	const sent = [];
-	const client = new MilliframeClient({
-		apiKey: 'conformance-key',
-		baseUrl: 'https://api.example.invalid',
-		maxRetries: 0,
-		fetch: async (url, init) => {
-			sent.push({ url: String(url), body: init?.body });
-			return new Response(JSON.stringify(response), { status, headers: { 'content-type': 'application/json' } });
-		}
-	});
-	let result;
-	try {
-		result = await consoleCall(client, route, exchange.request)();
-	} catch (err) {
-		if (err instanceof ValidationError && sent.length === 0) return outcome(false, ['refused_before_sending']);
-		if (err instanceof ApiError) return outcome(false, [`raised:${err.name}:${err.code}`]);
-		if (err instanceof MilliframeError) return outcome(false, [`raised:${err.name}`]);
-		throw err;
-	}
-	const checks = {};
-	if (exchange.request !== null && exchange.request !== undefined) {
-		const body = sent.length > 0 && typeof sent[0].body === 'string' ? JSON.parse(sent[0].body) : null;
-		checks.sent_as_stated = same(normalizedRequest(route, body), normalizedRequest(route, exchange.request));
-	}
-	if (route === 'GET /v1/jobs/{job_id}/receipt') {
-		const check = await verifyCustodyDigest(result);
-		return outcome(check.ok, check.codes, checks);
-	}
-	if (route === 'POST /v1/analyze') {
-		checks.read = result.job_id === response.job.job_id && result.hold_usd === response.hold_usd;
-		return outcome(true, semanticProblems(result).map((problem) => problem.code), checks);
-	}
-	const identity = { 'GET /v1/status': 'status', 'POST /v1/uploads': 'upload_id', 'POST /v1/quotes': 'quote_id' }[route];
-	if (identity !== undefined) checks.read = result[identity] === response[identity];
-	return outcome(true, [], checks);
-}
-
 async function run(item) {
 	switch (item.kind) {
 		case 'event':
@@ -220,8 +88,6 @@ async function run(item) {
 			return receiptVector(vectorOf(item.source));
 		case 'params_vector':
 			return paramsVector(vectorOf(item.source));
-		case 'console':
-			return replayConsole(readDocument(item.path));
 		default:
 			return null;
 	}

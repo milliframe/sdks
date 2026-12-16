@@ -4,23 +4,23 @@ Official `Apache-2.0` Python (`milliframe` on PyPI) and JavaScript/TypeScript (`
 
 Both packages ship with **zero core runtime dependencies** and share one interface across:
 
-- **Hosted Cloud API** (`https://api.milliframe.com`) — **100% Zero Training on Customer Uploads** (never trains on your files, free or paid), direct-to-storage presigned uploads, async batch jobs, signed webhooks, and verifiable custody receipts.
+- **Hosted Cloud API** (`https://api.milliframe.com`) — **Zero training on customer uploads** (never trains on your files, free or paid), direct-to-storage presigned uploads, async batch jobs, signed webhooks, and verifiable custody receipts.
 - **Self-hosted `--network=none` containers** — runs on your own servers with zero outbound internet access via `Client.from_local_server(...)` / `MilliframeClient.fromLocalServer(...)`.
 - **Local `Nano` & browser WebAssembly** — pluggable local Python execution (`milliframe[local]` optional extras or local CLI) and zero-upload browser execution (`milliframe/browser` WebAssembly, SHA-256 verified OPFS cache, and Web Worker RPC).
 
 ```text
-python/        Python package (`milliframe` on PyPI, 0.2.0, zero core deps)
-typescript/    JavaScript/TypeScript package (`milliframe` on npm, 0.2.0, ESM + CJS, zero core deps)
+python/        Python package (`milliframe` on PyPI, 0.3.0, zero core deps)
+typescript/    JavaScript/TypeScript package (`milliframe` on npm, 0.3.0, ESM + CJS, zero core deps)
 integrations/  MCP server, LangChain, LlamaIndex, OpenAI Agents and Vercel AI SDK packages over the SDKs
-conformance/   `make conformance`: both SDKs held to Milliframe's contracts where they are mounted
+conformance/   `make conformance`: both SDKs held to Milliframe's contracts and the Cloud API's OpenAPI document
 ```
 
-## Python quickstart (`0.2.0`)
+## Python quickstart (`0.3.0`)
 
 ```sh
-pip install "milliframe>=0.2.0"
+pip install "milliframe>=0.3.0"
 # Optional local Nano helpers:
-# pip install "milliframe[local]>=0.2.0"
+# pip install "milliframe[local]>=0.3.0"
 ```
 
 ```python
@@ -31,15 +31,15 @@ from milliframe import Client, verify_custody_digest, verify_webhook_headers
 state = milliframe.status()
 print(state.status, state.open)
 
-# 2. Hosted Cloud batch job: priced and agreed to, uploaded via presigned PUT, then POST /v1/analyze and poll
+# 2. Hosted Cloud batch job: uploaded via presigned PUT, then POST /v1/analyze and poll. Nothing is charged per job:
+#    it runs on the minutes and scans your plan includes this month, then on unit packs
 cloud = Client(api_key="YOUR_API_KEY")  # or set MILLIFRAME_API_KEY
-quote = cloud.create_quote(request_id="clip-0001-quote", media_kind="video", model="pii-video@2026.12", duration_sec=720)
 job = cloud.analyze(
     file="clip.mp4",
     model="pii-video@2026.12",
     output="both",
     model_options={"pii-video": {"blur_style": "pixelate"}},
-    accept=quote.accept(consent=True, ceiling=quote.max_hold_usd),
+    max_duration_sec=720,  # reserves 12 minutes while it runs, not the four-hour cap
     wait=True,
 )
 redacted_path = cloud.download_output(job, destination="redacted.mp4")  # receipt first, then the bytes
@@ -53,7 +53,7 @@ check = verify_custody_digest(event, input_file="invoice.pdf")
 assert check.ok
 ```
 
-## JavaScript / TypeScript quickstart (`0.2.0`)
+## JavaScript / TypeScript quickstart (`0.3.0`)
 
 Works in Node 18+ (ESM and CommonJS) with zero runtime dependencies. In a browser, `status()` and the `milliframe/browser` WebAssembly runtime work; the Cloud calls carry an API key and are for a server:
 
@@ -63,22 +63,21 @@ npm install milliframe
 
 ```ts
 import { readFile } from 'node:fs/promises';
-import { MilliframeClient, acceptQuote, status, verifyCustodyDigest, verifyWebhookHeaders } from 'milliframe';
+import { MilliframeClient, status, verifyCustodyDigest, verifyWebhookHeaders } from 'milliframe';
 
 // 1. Check API availability (no key required)
 const state = await status();
 console.log(state.status, state.open);
 
-// 2. Hosted Cloud batch job, priced and agreed to first
+// 2. Hosted Cloud batch job, on the minutes and scans your plan includes this month, then on unit packs
 const cloud = new MilliframeClient({ apiKey: process.env.MILLIFRAME_API_KEY });
-const quote = await cloud.createQuote({ requestId: 'clip-0001-quote', mediaKind: 'video', model: 'pii-video@2026.12', durationSec: 720 });
 const videoBytes = await readFile('clip.mp4');
 const job = await cloud.analyze({
 	data: new Uint8Array(videoBytes),
 	filename: 'clip.mp4',
 	model: 'pii-video@2026.12',
 	output: 'both',
-	accept: acceptQuote(quote, { consent: true, ceilingUsd: quote.max_hold_usd }),
+	maxDurationSec: 720, // reserves 12 minutes while it runs, not the four-hour cap
 	wait: true
 });
 const redactedBytes = await cloud.downloadOutput(job); // receipt first, then the bytes
@@ -118,7 +117,7 @@ Then `Client.from_local_server(unix_socket="mf-sock/mf.sock")` (Python) or `Mill
 - **Long transfers and retries:** `timeout` (`timeoutMs`) is how long a request may wait for its answer, never the cap of a whole upload or download. An `idempotency_key` covers one request: with a local file every run uploads anew, so to make a retry safe upload once (`upload_file` / `uploadBytes`) and submit its `source_uri` with the key.
 - **Typed error hierarchy:** Dedicated subclasses (`AuthenticationError`, `PaymentRequiredError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `ValidationError`, `RateLimitError`, `ServiceUnavailableError`, `ApiError`, `JobTimeoutError`, `LocalRuntimeError`, `VerificationError`) all inheriting from `MilliframeError`. While the hosted API is not open, every call answers `ServiceUnavailableError` with `code` `not_open` at once, as `status()` says.
 - **Chain-of-custody & webhook verification:** Pure-stdlib Python and WebCrypto TypeScript helpers validate canonical SHA-256 custody digests (`verify_custody_digest` / `verifyCustodyDigest`) and `X-Milliframe-Signature` HMAC webhooks (`verify_webhook_signature` / `verifyWebhookSignature`). A receipt's signature takes the signer's public key and is checked by the runtime, not here.
-- **Quotes and consent:** a Cloud job that is not free is priced first (`create_quote` / `createQuote`) and agreed to in so many words (`quote.accept(consent=True, ceiling=...)` / `acceptQuote(quote, { consent: true, ceilingUsd })`); a job holds at most its ceiling and covers at most four hours of media.
+- **Plans and unit packs, never a charge per job:** a Cloud job runs on the minutes of media and scans your plan includes each month, then on unit packs, or in the free, watermarked Sandbox (`sandbox=True` / `sandbox: true` asks for it). Its answer states what pays for it (`funding`) and what it reserves while it runs (`reserved`: one scan, or the minutes of `max_duration_sec`, at most four hours). A job they cannot cover is refused with `PaymentRequiredError` (402), whose `unit`, `needed`, `plan_left` / `planLeft`, `packs_left` / `packsLeft` and `resets_on` / `resetsOn` say how far short it is.
 
 ## What the clients refuse
 
@@ -149,7 +148,7 @@ Every gate runs from the repository root, with no other checkout beside it: the 
 make audit
 ```
 
-`make conformance` holds both SDKs to Milliframe's own contracts, fixtures and signing vectors, read from where those are mounted (`MILLIFRAME_META_DIR`) and never copied here. Each accepted document must verify in both languages, each refused one must be refused for the reason the contract names, and the two SDKs must agree on every item. Without the mount it stops and says so.
+`make conformance` holds both SDKs to what they are written against, read where it is mounted and never copied here. With `MILLIFRAME_META_DIR`, Milliframe's own contracts, fixtures and signing vectors: each accepted document must verify in both languages, and each refused one must be refused for the reason the contract names. With `MILLIFRAME_API_DIR`, the Cloud API's own OpenAPI document (`openapi.gen.json`): every request either SDK makes must be one the API takes, a member either checks before sending must be checked at the API's own bound, every member of every answer must be read, and the SDKs' types must state the API's members. Every `/v1` operation, member and public method is covered or said why not, and the two SDKs must agree on every item. With neither mounted it stops and says so.
 
 Or test each package directly:
 

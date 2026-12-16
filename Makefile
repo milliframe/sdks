@@ -1,6 +1,7 @@
 # Milliframe SDKs. `make audit` runs every gate of this repository on its own: no other checkout is read, and it never
 # reaches a network beyond the pinned package registries its first installation fetches from. `make conformance`
-# holds both SDKs to Milliframe's contracts where they are mounted, and copies nothing of theirs here.
+# holds both SDKs to Milliframe's contracts and to the Cloud API's OpenAPI document where those are mounted, and copies
+# nothing of theirs here.
 .PHONY: audit check python-test ts-deps ts-build ts-test integrations-venv integrations-test integrations-lock \
 	license-check public-check readme-check root-check secrets conformance
 
@@ -176,7 +177,9 @@ secrets:
 	"$$bin" dir --config .gitleaks.toml --ignore-gitleaks-allow --max-archive-depth $(GITLEAKS_ARCHIVE_DEPTH) "$$tmp/files" --redact --no-banner --exit-code 1; \
 	echo "secrets ok: gitleaks $(GITLEAKS_VERSION) found no leak in $$history or in the committable work tree"
 
-# Both SDKs against the contracts where they are mounted (MILLIFRAME_META_DIR): read there, never copied here.
-# Without the mount it stops and says how to mount it; `make audit` does not need it.
-conformance: ts-build
-	$(PYTHON) conformance/run.py
+# Both SDKs against the contracts (MILLIFRAME_META_DIR) and against the Cloud API's own OpenAPI document
+# (MILLIFRAME_API_DIR, its openapi.gen.json), each where it is mounted: read there, never copied here. It runs in the
+# integrations' environment, whose hash-pinned jsonschema judges requests and answers by the API's schemas. With
+# neither mounted it stops and says how to mount them; `make audit` needs neither.
+conformance: ts-build integrations-venv
+	$(INTEGRATIONS_PYTHON) conformance/run.py

@@ -27,7 +27,6 @@ from .errors import (
     LocalRuntimeError,
     MilliframeError,
     RateLimitError,
-    ServiceUnavailableError,
     ValidationError,
     VerificationError,
     api_error_from_response,
@@ -37,13 +36,11 @@ from .local import LocalNanoBackend, OnnxNanoBackend
 from .semantics import Problem, codes_of
 from .types import (
     MAX_MEDIA_DURATION_SEC,
-    Accept,
     Analysis,
     BatchJob,
     CustodyReceipt,
     InferenceEvent,
     Payload,
-    Quote,
     Status,
     UploadTarget,
     normalize_models,
@@ -61,6 +58,9 @@ from .verification import (
 
 _VALID_RUNTIMES = ("cloud", "self_hosted", "local_nano")
 _RETRYABLE_STATUS_CODES = (429, 502, 503, 504)
+#: Refusals that are a state, not a blip: the hosted API is not open, or the Sandbox's month is used up. Asking again in
+#: a second changes nothing, so a request that could be retried is not.
+_LASTING_CODES = ("not_open", "sandbox_quota_exceeded")
 #: The host a request over a Unix socket names: the socket, not the name, decides where it goes.
 _UNIX_SOCKET_BASE_URL = "http://localhost"
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".mts", ".m2ts", ".mpg", ".mpeg"}
@@ -315,24 +315,6 @@ def _check_bounds(label: str, value: Any, low: int, high: int) -> None:
         return
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
         raise ValidationError(f"{label} must be a whole number from {low} to {high}.", code="invalid_request")
-
-
-def _check_positive(label: str, value: Any, high: float) -> None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= high:
-        raise ValidationError(f"{label} must be a number above 0 and at most {high:g}.", code="invalid_request")
-
-
-def _accept_member(accept: Accept | Mapping[str, Any]) -> dict[str, Any]:
-    """``accept`` as the API reads it: consent to one quote, given in so many words, with a ceiling."""
-    if isinstance(accept, Accept):
-        return accept.to_dict()
-    if not isinstance(accept, Mapping):
-        raise ValidationError("accept is quote.accept(consent=True, ceiling=...).", code="invalid_request")
-    return Accept(
-        quote_id=accept.get("quote_id"),  # type: ignore[arg-type]
-        consent=accept.get("consent"),  # type: ignore[arg-type]
-        ceiling_usd=accept.get("ceiling_usd"),  # type: ignore[arg-type]
-    ).to_dict()
 
 
 def _event_members(event: InferenceEvent | Mapping[str, Any]) -> Mapping[str, Any]:
@@ -629,8 +611,7 @@ class Client:
                 raw_err = err.read() if hasattr(err, "read") else b""
                 resp_headers = {k.lower(): v for k, v in (err.headers.items() if err.headers else ())}
                 api_err = api_error_from_response(int(err.code), raw_err, url=url, headers=resp_headers)
-                # `not_open` is a state of the service, not a blip: asking again in a second changes nothing.
-                transient = not (isinstance(api_err, ServiceUnavailableError) and api_err.code == "not_open")
+                transient = api_err.code not in _LASTING_CODES
                 if retryable and transient and attempt + 1 < attempts and err.code in _RETRYABLE_STATUS_CODES:
                     delay = (
                         api_err.retry_after
@@ -698,7 +679,16 @@ class Client:
             raise MilliframeError(f"{self.base_url}/v1/status answered without a status.") from err
 
     def health(self) -> dict[str, Any]:
-        """Query ``GET /health`` on the configured Cloud or self-hosted endpoint."""
+        """Query ``GET /health`` on a self-hosted server (or local runtime readiness for ``local_nano``).
+
+        The Cloud API serves no such route: on ``runtime="cloud"`` this raises :class:`ValidationError` before anything
+        is sent, and :meth:`status` says whether the Cloud API is open.
+        """
+        if self.runtime == "cloud":
+            raise ValidationError(
+                "health() asks a self-hosted server; the Cloud API has no /health. status() says whether it is open.",
+                code="invalid_request",
+            )
         if self.runtime == "local_nano":
             state = self._local_backend.status()
             return {"status": state.status, "delivery_mode": "local_nano"}
@@ -777,62 +767,6 @@ class Client:
         )
         return target
 
-    def create_quote(
-        self,
-        *,
-        request_id: str,
-        media_kind: str,
-        model: str | None = None,
-        models: Sequence[str] | None = None,
-        model_versions: Mapping[str, str] | None = None,
-        duration_sec: float | None = None,
-        source_fps: float | None = None,
-        sandbox: bool | None = None,
-    ) -> Quote:
-        """Price one Cloud job before anything is uploaded, via ``POST /v1/quotes``. Nothing is held.
-
-        ``request_id`` (8 to 200 characters) is your own name for the quote: asking again with the same one and the same
-        request answers with the first quote. Video and audio state their length (``duration_sec``, at most four hours,
-        14400 s) and may state their frame rate (``source_fps``); an image, a document or a 3D asset states neither.
-        Agree with ``quote.accept(consent=True, ceiling=...)`` and pass that to :meth:`create_job` (``accept=...``).
-        """
-        if self.runtime != "cloud":
-            raise ValidationError("create_quote() requires runtime='cloud'.", code="invalid_request")
-        if not isinstance(request_id, str) or not 8 <= len(request_id) <= 200:
-            raise ValidationError("request_id must be between 8 and 200 characters.", code="invalid_idempotency_key")
-        validate_media_kind(media_kind)
-        resolved_models, resolved_versions = normalize_models(model=model, models=models, model_versions=model_versions)
-        entries = [f"{name}@{resolved_versions[name]}" if resolved_versions and name in resolved_versions else name for name in resolved_models]
-        body: dict[str, Any] = {"request_id": request_id, "media_kind": media_kind, "models": entries}
-        if media_kind in ("video", "audio"):
-            if duration_sec is None:
-                raise ValidationError(f"A {media_kind} quote states the media's length: pass duration_sec.", code="invalid_request")
-            _check_positive("duration_sec", duration_sec, MAX_MEDIA_DURATION_SEC)
-            body["duration_sec"] = duration_sec
-            if source_fps is not None:
-                _check_positive("source_fps", source_fps, 1000)
-                body["source_fps"] = source_fps
-        elif duration_sec is not None or source_fps is not None:
-            raise ValidationError(
-                f"A {media_kind} is metered by the scan: duration_sec and source_fps are for video and audio.",
-                code="invalid_request",
-            )
-        if sandbox is not None:
-            if not isinstance(sandbox, bool):
-                raise ValidationError("sandbox must be True or False.", code="invalid_request")
-            body["sandbox"] = sandbox
-        _, answer = self._request_json(
-            "POST",
-            "/v1/quotes",
-            json_body=body,
-            authenticated=True,
-            retryable=True,  # request_id makes asking again safe: the same request answers with the same quote
-        )
-        try:
-            return Quote.from_dict(answer)
-        except (KeyError, TypeError, ValueError) as err:
-            raise MilliframeError("POST /v1/quotes returned an unexpected payload.") from err
-
     def create_job(
         self,
         *,
@@ -853,7 +787,6 @@ class Client:
         max_duration_sec: int | None = None,
         sandbox: bool | None = None,
         idempotency_key: str | None = None,
-        accept: Accept | Mapping[str, Any] | None = None,
     ) -> BatchJob:
         """Queue a Cloud batch job via ``POST /v1/analyze``.
 
@@ -861,10 +794,14 @@ class Client:
         ``https://`` URL) or a local ``file`` path / raw ``bytes`` (which is uploaded
         automatically via ``POST /v1/uploads`` and direct ``PUT``).
 
-        A job that is not free needs the caller's consent to its price: ``accept=quote.accept(consent=True,
-        ceiling=...)`` from :meth:`create_quote`. Without it the API refuses the job (422 ``quote_required``); a
-        Sandbox job needs none. ``max_duration_sec`` is at most four hours of media (14400 s) and ``output_ttl_sec``
-        3600 to 78000 s, as the API holds them.
+        Nothing is charged per job: a job draws on minutes of media (video, audio) or scans (an image, a document, a 3D
+        asset) that were included or bought before. It runs on the minutes and scans the plan includes this month, then
+        on unit packs; with no plan, on the packs bought of its unit; with neither, or when asked (``sandbox=True``), in
+        the free, watermarked Sandbox. The answer says which (``job.funding``) and what the job reserves while it runs
+        (``job.reserved``): one scan, or the minutes of ``max_duration_sec``, four hours (14400 s) when none is stated,
+        so state it to reserve less. A job none of them can cover is refused before it runs:
+        :class:`PaymentRequiredError`, whose members say how far short it is, or :class:`RateLimitError`
+        (``sandbox_quota_exceeded``) once the Sandbox's month is used up. ``output_ttl_sec`` is 3600 to 78000 s.
         """
         if self.runtime != "cloud":
             raise ValidationError(
@@ -939,8 +876,6 @@ class Client:
             body["max_duration_sec"] = max_duration_sec
         if sandbox is not None:
             body["sandbox"] = sandbox
-        if accept is not None:
-            body["accept"] = _accept_member(accept)
 
         extra_headers: dict[str, str] = {}
         if idempotency_key is not None:
@@ -1236,7 +1171,6 @@ class Client:
         wait_timeout: float = 600.0,
         output_dir: str | Path | None = None,
         payload: Literal[False] = False,
-        accept: Accept | Mapping[str, Any] | None = None,
     ) -> InferenceEvent | BatchJob: ...
 
     @overload
@@ -1267,7 +1201,6 @@ class Client:
         wait_timeout: float = 600.0,
         output_dir: str | Path | None = None,
         payload: Literal[True],
-        accept: Accept | Mapping[str, Any] | None = None,
     ) -> Analysis: ...
 
     @overload
@@ -1298,7 +1231,6 @@ class Client:
         wait_timeout: float = 600.0,
         output_dir: str | Path | None = None,
         payload: bool,
-        accept: Accept | Mapping[str, Any] | None = None,
     ) -> InferenceEvent | BatchJob | Analysis: ...
 
     def analyze(
@@ -1328,7 +1260,6 @@ class Client:
         wait_timeout: float = 600.0,
         output_dir: str | Path | None = None,
         payload: bool = False,
-        accept: Accept | Mapping[str, Any] | None = None,
     ) -> InferenceEvent | BatchJob | Analysis:
         """Analyze a file, raw bytes, or remote URI using the configured runtime.
 
@@ -1339,9 +1270,8 @@ class Client:
           an :class:`InferenceEvent`.
         - ``runtime="cloud"``: uploads local bytes via ``POST /v1/uploads`` -> ``PUT``
           (or uses ``source_uri``), submits ``POST /v1/analyze``, and returns a
-          :class:`BatchJob` (polling to completion when ``wait=True``). A job that is
-          not free carries ``accept=quote.accept(consent=True, ceiling=...)``
-          (:meth:`create_quote`).
+          :class:`BatchJob` (polling to completion when ``wait=True``). What pays for
+          it, and what it reserves while it runs, are as :meth:`create_job` says.
 
         Every event is held to what it says before it is returned (:mod:`milliframe.semantics`): ``ok`` is the boolean
         its verdict fixes, a refusal hands nothing on and recommends no release, no output is the input's own digest.
@@ -1364,11 +1294,6 @@ class Client:
         validate_output(output)
         if not isinstance(payload, bool):
             raise ValidationError("payload must be True or False.", code="invalid_request")
-        if accept is not None and self.runtime != "cloud":
-            raise ValidationError(
-                "accept is consent to a Cloud quote; a self-hosted server and a local runtime charge nothing.",
-                code="invalid_request",
-            )
 
         if self.runtime == "local_nano":
             if source_uri is not None:
@@ -1537,7 +1462,6 @@ class Client:
             max_duration_sec=max_duration_sec,
             sandbox=sandbox,
             idempotency_key=idempotency_key,
-            accept=accept,
         )
         if wait:
             return self.wait_for_job(

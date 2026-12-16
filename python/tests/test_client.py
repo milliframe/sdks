@@ -115,7 +115,7 @@ def _sample_job(
                 "media_duration_sec": 60.0,
                 "chunks_processed": 1,
                 "source_fps": 30.0,
-                "billed_usd": 0.035,
+                "billed_usd": 0.0,
             }
             if is_done
             else None
@@ -272,7 +272,10 @@ class CloudClientTest(_LoopbackMixin, unittest.TestCase):
             self.assertEqual(client.base_url, self.base_url)
             st = client.status()
             self.assertTrue(st.open)
-            self.assertEqual(client.health(), {"status": "ok", "message": "The API is open."})
+            asked = len(self.recorded)
+            with self.assertRaisesRegex(ValidationError, "no /health"):
+                client.health()
+            self.assertEqual(len(self.recorded), asked)
 
         with patch.dict(os.environ, {}, clear=True):
             anon = Client(base_url=self.base_url, max_retries=0)
@@ -312,7 +315,13 @@ class CloudClientTest(_LoopbackMixin, unittest.TestCase):
                 )
                 return _json_resp(
                     202,
-                    {"job": job, "funding": "credits", "watermark": False, "max_duration_sec": 300},
+                    {
+                        "job": job,
+                        "funding": "plan",
+                        "watermark": False,
+                        "max_duration_sec": 300,
+                        "reserved": {"unit": "minute", "units": 5},
+                    },
                 )
             if req["method"] == "GET" and req["path"] == "/v1/jobs/job_01TESTJOB0001":
                 poll_calls["count"] += 1
@@ -365,7 +374,8 @@ class CloudClientTest(_LoopbackMixin, unittest.TestCase):
                 self.assertTrue(job.is_succeeded)
                 self.assertEqual(job.job_id, "job_01TESTJOB0001")
                 self.assertIsNotNone(job.billing)
-                self.assertEqual(job.billing.billed_usd, 0.035)  # type: ignore[union-attr]
+                self.assertEqual(job.billing.billable_units, 1.0)  # type: ignore[union-attr]
+                self.assertEqual(job.billing.billed_usd, 0.0)  # type: ignore[union-attr]
                 self.assertIsInstance(job.custody, CustodyReceipt)
 
                 # Verify upload PUT carried exact Content-Length & NO Authorization header.
@@ -457,7 +467,7 @@ class CloudClientTest(_LoopbackMixin, unittest.TestCase):
         cases: list[tuple[int, type[ApiError], dict[str, Any]]] = [
             (400, ValidationError, {"error": "bad_request", "message": "Malformed input."}),
             (401, AuthenticationError, {"error": "unauthorized", "message": "Invalid API key."}),
-            (402, PaymentRequiredError, {"error": "insufficient_credits", "message": "Top up required."}),
+            (402, PaymentRequiredError, {"error": "units_exhausted", "message": "Add a pack.", "unit": "scans", "needed": 1, "packs_left": 0}),
             (403, PermissionDeniedError, {"error": "cloud_terms_required", "message": "Accept terms."}),
             (404, NotFoundError, {"error": "not_found", "message": "No such job."}),
             (409, ConflictError, {"error": "model_not_available", "message": "Model closed."}),
@@ -513,7 +523,13 @@ class CloudClientTest(_LoopbackMixin, unittest.TestCase):
                 return _json_resp(503, {"error": "busy", "message": "Try again."})
             return _json_resp(
                 200,
-                {"job": _sample_job("job_01IDEM00001"), "funding": "sandbox", "watermark": True, "max_duration_sec": 120},
+                {
+                    "job": _sample_job("job_01IDEM00001"),
+                    "funding": "sandbox",
+                    "watermark": True,
+                    "max_duration_sec": 120,
+                    "reserved": {"unit": "minute", "units": 2},
+                },
             )
 
         self.responder = flaky_idem
@@ -527,6 +543,7 @@ class CloudClientTest(_LoopbackMixin, unittest.TestCase):
         self.assertEqual(replayed.funding, "sandbox")
         self.assertTrue(replayed.watermark)
         self.assertEqual(replayed.max_duration_sec, 120)
+        self.assertEqual((replayed.reserved.unit, replayed.reserved.units), ("minute", 2.0))  # type: ignore[union-attr]
 
     def test_download_named_artifact_and_direct_url(self) -> None:
         sheet_bytes = b"tracks-summary-json"
