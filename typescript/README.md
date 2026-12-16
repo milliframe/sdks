@@ -158,6 +158,7 @@ It also holds a job's receipt to the job's own request (`check.checkedFiles.requ
 - `createJob()`'s answer states what the job reserves while it runs (`job.reserved`, a `Reserved`) beside `funding` (now typed `Funding`), `watermark` and `max_duration_sec`; `quote_id`, `ceiling_usd` and `hold_usd` are gone, and `JobBilling.billed_usd` is `0`.
 - `PaymentRequiredError` says how far short a job is: `unit` (a `Unit`), `needed`, `planLeft`, `packsLeft` and `resetsOn`.
 - A Sandbox month that is used up (429 `sandbox_quota_exceeded`) is not asked again, `health()` on the Cloud API throws `ValidationError` before sending (the Cloud API has no `/health`, and `status()` says whether it is open), and a version pin's patch has one to four digits, as the API takes it.
+- `analyze()` throws `ValidationError` for an option the runtime would leave unread, where it dropped it before: a Cloud job's own options (`webhookUrl`, `maxDurationSec`, `sandbox: true`, `wait: true`, `preset`, ...) and `sourceUri` on a self-hosted server or a browser pack, a version pin there, and an `output` other than what the answer binds. `pollIntervalMs` and `waitTimeoutMs` need `wait: true`, and `localAdapter` is for `runtime: 'browser_wasm'` alone.
 
 ## Error handling
 

@@ -137,7 +137,7 @@ class ServiceUnavailableError(ApiError):
 
 
 class LocalRuntimeError(MilliframeError):
-    """Raised when local Nano execution fails or optional local runtime tools are unavailable."""
+    """Raised when a local runtime is not configured or not found (the Milliframe CLI), or a local run fails."""
 
 
 class JobTimeoutError(MilliframeError):

@@ -235,7 +235,7 @@ class Guard:
         if client.runtime not in ("cloud", "self_hosted") and not isinstance(client.local_backend, SubprocessMfBackend):
             raise GuardError(
                 "The guard runs checks on the Cloud API, on your own server or through the Milliframe CLI "
-                "(SubprocessMfBackend). A local Nano backend runs no document pack."
+                "(local_backend=SubprocessMfBackend(...)); this local client has no CLI to run a document pack through."
             )
         if wait_timeout <= 0 or poll_interval <= 0 or max_bytes < 1:
             raise ValueError("wait_timeout, poll_interval and max_bytes must be positive.")
@@ -676,7 +676,14 @@ class Guard:
         output: str,
     ) -> _Answer:
         """On your own server or through the CLI: the event comes back at once. A pack that hands a file on is asked
-        for it (``payload=True``), and the SDK holds the event and the file to the event's custody record."""
+        for it (``payload=True``).
+
+        Before ``analyze`` returns, the SDK has held the event to its custody record (its digest, the input sent, the
+        answer's result and the file handed back), and on your own server the request sent as well (``params_sha256``,
+        with the output the answer's form binds). None of that is done again here. What the SDK cannot hold is the
+        request the CLI was given: it reads its options on its standard input and states them nowhere else, so the
+        record is held to it below.
+        """
         handed: Payload | None = None
         try:
             if output == "json":
@@ -704,21 +711,20 @@ class Guard:
         if not isinstance(event, InferenceEvent):
             raise GuardError("The server answered with no event.")
         if event.custody is None:
+            # The SDK passes an answer that asked for no file and carries no record, held to what it says alone; this
+            # guard vouches for nothing without one.
             raise UnverifiedAnswerError("The answer carries no custody record, so it cannot be vouched for.")
         name = PAYLOAD_OUTPUTS.get(model)
         if handed is not None and handed.name != name:
             raise UnverifiedAnswerError(f"{model} hands on {name}, and the answer handed back {handed.name}.")
-        verification = verify_custody_digest(event, input_bytes=data, outputs={handed.name: handed.data} if handed else None)
-        _require(verification)
-        if self.where == "local_cli" or output == "json":
-            # Where the file was asked of your own server, the SDK has held the answer to the request already, with the
-            # output its form binds: both for an answer in parts, json for the JSON answer of a server older than parts.
+        if self.where == "local_cli":
             _hold_request(event.custody, model, model_options, output)
+        held = {"input", "result", "request"} | ({handed.name} if handed is not None else set())
         return _Answer(
             event=event,
             receipt=event.custody,
             job=None,
-            checked=_checked(verification, "request"),
+            checked=("receipt",) + tuple(sorted(held)),
             delivered=handed.data if handed is not None else None,
         )
 
@@ -767,15 +773,17 @@ class Guard:
             raise GuardError("The job's events.jsonl did not come back as bytes.")
         event = _one_event(events)
         delivered = self._cloud_payload(job, PAYLOAD_OUTPUTS.get(model))
-        outputs: dict[str, bytes] = {"events_jsonl": events}
-        if delivered is not None:
-            outputs[PAYLOAD_OUTPUTS[model]] = delivered
-        # The job itself, not only its receipt: the SDK then holds the receipt to the request the job states as well.
-        verification = verify_custody_digest(job, input_bytes=data, outputs=outputs, event=event)
+        # download_output held the job's receipt before it fetched anything (its digest, and the request the job
+        # states), then events.jsonl to its digest; _cloud_payload held the file to its own. Neither is hashed again.
+        # What no call has held yet is held here: the bytes this guard sent, the event the job answered with, and the
+        # job judged beside that event (an output bound under the input's own digest passes only a clean pass-through,
+        # an ok verdict). The receipt's own checks run again with it, at the cost of hashing the receipt alone.
+        verification = verify_custody_digest(job, input_bytes=data, event=event)
         _require(verification)
         # And to the request this guard sent, which the job's own statement of it could differ from.
         _hold_request(job.custody, model, model_options, output)
-        return _Answer(event=event, receipt=job.custody, job=job, checked=_checked(verification, "request"), delivered=delivered)
+        held = ["request", "events_jsonl"] + ([PAYLOAD_OUTPUTS[model]] if delivered is not None else [])
+        return _Answer(event=event, receipt=job.custody, job=job, checked=_checked(verification, *held), delivered=delivered)
 
     def _cloud_payload(self, job: BatchJob, name: str | None) -> bytes | None:
         """The payload a hybrid pack hands on, where the job's artifacts name it; held to its custody digest."""

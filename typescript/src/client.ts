@@ -24,12 +24,8 @@ import {
 	type CustodyReceipt,
 	type DownloadOutputOptions,
 	type Funding,
-	type InferenceEvent,
 	type LocalAnalyzeAdapter,
-	type AnalysisMode,
 	type MediaKind,
-	type OutputMode,
-	type Payload,
 	type PayloadOption,
 	type Reserved,
 	type Status,
@@ -43,11 +39,12 @@ import {
 	validateMode,
 	validateOutput
 } from './types.js';
+import { type SentRequest, heldToCustody, verificationError } from './custody.js';
 import { parseJson } from './json.js';
 import { type FormPart, MultipartError, formDataBoundary, readFormData } from './multipart.js';
-import { type Problem, ProblemCode, codesOf, semanticProblems } from './semantics.js';
+import { ProblemCode } from './semantics.js';
 import { unixSocketFetch } from './unix.js';
-import { canonicalJson, computeParamsSha256, sha256Bytes, toArrayBuffer, verifyCustody, wireJson, wireOptions } from './verification.js';
+import { canonicalJson, sha256Bytes, toArrayBuffer, verifyCustody, wireJson, wireOptions } from './verification.js';
 import { BASE_URL, LOCAL_SERVER_URL } from './version.js';
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
@@ -155,31 +152,6 @@ function sleepMs(ms: number): Promise<void> {
  */
 const PARTS_ACCEPT = 'multipart/form-data, application/json;q=0.9';
 
-/** A payload as a server handed it back, before it is held to the event. */
-interface HandedBack {
-	name: string;
-	filename: string | null;
-	contentType: string | null;
-	bytes: Uint8Array;
-}
-
-/**
- * What a call asked a self-hosted server to run, as the server read it: the packs it named (none where it named none,
- * and the server ran every pack it mounts), the options as sent (read back from the header) and the mode.
- */
-interface SentRequest {
-	models: string[];
-	modelOptions: Record<string, Record<string, unknown>> | undefined;
-	mode: AnalysisMode;
-}
-
-/**
- * A server runs the packs a call names in that order, and where it names none every pack it mounts, in the order it
- * mounted them. No event states that order, so a request that named no pack is held in each order of the packs the
- * event states, up to this many packs (720 orders).
- */
-const MAX_UNNAMED_PACKS = 6;
-
 /**
  * `modelOptions` as the `x-mf-model-options` header carries them: the options as the engine reads them (`wireOptions`:
  * a float read by `parseJson` keeps its fraction, a caller's own object goes as `JSON.stringify` sends it), on one line
@@ -196,81 +168,6 @@ function optionsHeader(modelOptions: Record<string, unknown>): string {
 		});
 	}
 	return text.replace(/[\u007f-\uffff]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`);
-}
-
-/** Each order of `items`, the order given first. */
-function* ordersOf<T>(items: readonly T[]): Generator<T[]> {
-	if (items.length <= 1) {
-		yield [...items];
-		return;
-	}
-	for (let index = 0; index < items.length; index += 1) {
-		const rest = [...items.slice(0, index), ...items.slice(index + 1)];
-		for (const tail of ordersOf(rest)) yield [items[index], ...tail];
-	}
-}
-
-/**
- * Why the event's custody record does not bind the request that was sent (`params_sha256`), or nothing. A server that
- * ran with other options than the ones sent (a proxy that dropped the header, say) hands back a document made from
- * another request, which every other digest would still vouch for. doc-redact's terms are bound by their number, so
- * this holds a request that names terms without any record of them.
- */
-async function requestProblems(event: Record<string, unknown>, request: SentRequest, output: OutputMode): Promise<string[]> {
-	const custody = event.custody;
-	const stated =
-		custody !== null && typeof custody === 'object' && !Array.isArray(custody)
-			? (custody as Record<string, unknown>).params_sha256
-			: undefined;
-	if (typeof stated !== 'string') return []; // verifyCustodyDigest has said so already
-	const ran = event.models;
-	const packs =
-		request.models.length > 0 ? request.models : ran !== null && typeof ran === 'object' && !Array.isArray(ran) ? Object.keys(ran) : [];
-	// A server refuses options for a pack it does not run, and options that are no object. An answer from a run that left
-	// out a pack the options name is the answer to a request without them: the header did not reach the server.
-	const sent: unknown = request.modelOptions;
-	if (sent !== undefined && (sent === null || typeof sent !== 'object' || Array.isArray(sent))) {
-		return ['model_options was sent as no object, and no server runs such a request: the answer is to another one'];
-	}
-	const given = (sent ?? {}) as Record<string, unknown>;
-	const unrun = Object.keys(given).filter((name) => !packs.includes(name)).sort();
-	if (unrun.length > 0) {
-		return [
-			`model_options names ${unrun.join(', ')}, which did not run: the options did not reach the server (a proxy ` +
-				'may have dropped the x-mf-model-options header), so the answer is to another request'
-		];
-	}
-	const shapeless = Object.keys(given)
-		.filter((name) => given[name] === null || typeof given[name] !== 'object' || Array.isArray(given[name]))
-		.sort();
-	if (shapeless.length > 0) {
-		return [`model_options.${shapeless[0]} was sent as no object, and no server runs such a request`];
-	}
-	let orders: Iterable<string[]>;
-	if (request.models.length > 0) {
-		orders = [request.models];
-	} else {
-		if (packs.length > MAX_UNNAMED_PACKS) {
-			return [
-				`${packs.length} packs ran that the call did not name, in an order the event does not state: name them ` +
-					'(models: [...]) to have the request held to params_sha256'
-			];
-		}
-		orders = ordersOf(packs);
-	}
-	try {
-		for (const order of orders) {
-			if ((await computeParamsSha256({ models: order, modelOptions: request.modelOptions, output, mode: request.mode })) === stated) {
-				return [];
-			}
-		}
-	} catch (cause) {
-		return [`the request that was sent has no canonical form: ${cause instanceof Error ? cause.message : String(cause)}`];
-	}
-	return [
-		`params_sha256 is not the hash of the request that was sent (its packs, model_options, output ${output}, ` +
-			`mode ${request.mode}): the server ran another request`
-	];
 }
 
 /**
@@ -299,112 +196,6 @@ function isBatchJob(value: unknown): boolean {
 		typeof job.output_ttl_sec === 'number' &&
 		Number.isFinite(job.output_ttl_sec)
 	);
-}
-
-function verificationError(message: string, problems: readonly Problem[]): VerificationError {
-	return new VerificationError(message, { problems: problems.map((problem) => problem.message), codes: codesOf(problems) });
-}
-
-function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
-	if (left.byteLength !== right.byteLength) return false;
-	for (let index = 0; index < left.byteLength; index += 1) if (left[index] !== right[index]) return false;
-	return true;
-}
-
-/**
- * The event and the payload `source` handed back, held to the event's own custody record and to what it says. The event
- * must not contradict itself (`semantics`: `ok` and its verdict, a refusal that hands nothing on, no input bound as its
- * own output). Its record must bind the event's result and the input that was sent, and its digest must be the one of
- * what it binds. A payload must be the one the record binds, by name and by SHA-256; a record that binds a payload nobody
- * handed back (when one was asked for), or two, is refused. Where `request` is given, the record must bind it as well
- * (`params_sha256`, with `output`). An answer to a call that asked for no payload (`payloadAsked: false`) may carry no
- * record at all; it is then held to what it says alone. Throws `VerificationError` with every reason and its code;
- * nothing that fails is returned.
- */
-async function heldToCustody(
-	eventValue: unknown,
-	handed: HandedBack | null,
-	input: Uint8Array,
-	source: string,
-	request: SentRequest | null,
-	output: OutputMode,
-	payloadAsked = true
-): Promise<Analysis> {
-	if (eventValue === null || typeof eventValue !== 'object' || Array.isArray(eventValue)) {
-		throw new MilliframeError(`${source} did not answer with an event.`);
-	}
-	const event = eventValue as Record<string, unknown>;
-	const custody = event.custody;
-	if ((custody === null || custody === undefined) && !payloadAsked) {
-		// An event that carries no receipt (an event may carry none): nothing to recompute, and what it says is held
-		// all the same.
-		const said = semanticProblems(event);
-		if (said.length > 0) throw verificationError(`The answer of ${source} contradicts itself.`, said);
-		return { event: event as unknown as InferenceEvent, payload: null };
-	}
-	const outputs =
-		custody !== null && typeof custody === 'object' && !Array.isArray(custody)
-			? (custody as Record<string, unknown>).outputs_sha256
-			: undefined;
-	const outputRecord = outputs !== null && typeof outputs === 'object' && !Array.isArray(outputs) ? (outputs as Record<string, unknown>) : null;
-	const problems: Problem[] = [];
-	let headline: string | null = null;
-	const bound = outputRecord === null ? [] : Object.entries(outputRecord).filter(([name]) => name !== 'result');
-	if (outputRecord === null || !Object.prototype.hasOwnProperty.call(outputRecord, 'result')) {
-		problems.push({ code: ProblemCode.RESULT_UNBOUND, message: 'custody.outputs_sha256.result is missing' });
-		headline = `${source} answered with an event whose custody record binds no result: nothing vouches for it.`;
-	}
-	let name: string | null = null;
-	if (bound.length > 1) {
-		const names = bound.map(([each]) => each).sort();
-		problems.push(...names.map((each) => ({ code: ProblemCode.PAYLOADS_AMBIGUOUS, message: `outputs_sha256.${each} is one of several payloads bound` })));
-		headline ??= `The event binds ${bound.length} payloads (${names.join(', ')}): a run hands on one.`;
-	} else if (handed === null) {
-		if (bound.length === 1 && payloadAsked) {
-			const [missing] = bound[0];
-			problems.push({ code: ProblemCode.PAYLOAD_MISSING, message: `outputs_sha256.${missing} is bound and was not handed back` });
-			headline ??=
-				`The event binds a payload (${missing}) that ${source} did not hand back. A server from before payload delivery ` +
-				'answers with the event alone: run a newer engine image to have it handed back.';
-		}
-	} else if (bound.length === 0 || bound[0][0] !== handed.name) {
-		problems.push({ code: ProblemCode.OUTPUT_UNBOUND, message: `outputs_sha256.${handed.name} is not bound` });
-		headline ??= `${source} handed back a payload (${handed.name}) that the event binds nothing under.`;
-	} else {
-		name = handed.name;
-	}
-	// A transformed answer never hands its input back as the output; a clean pass-through (an ok verdict) may.
-	if (handed !== null && event.fused_verdict !== 'ok' && sameBytes(handed.bytes, input)) {
-		problems.push({ code: ProblemCode.INPUT_AS_OUTPUT, message: `The payload ${source} handed back is the input itself, byte for byte.` });
-	}
-	const { verification: check, problems: found } = await verifyCustody(event, {
-		inputBytes: input,
-		...(handed !== null && name !== null ? { outputs: { [name]: handed.bytes } } : {})
-	});
-	problems.push(...found);
-	const held: Record<string, ProblemCode> = { input: ProblemCode.INPUT_MISMATCH, result: ProblemCode.RESULT_UNBOUND };
-	if (name !== null) held[`output:${name}`] = ProblemCode.OUTPUT_UNBOUND;
-	if (problems.some((problem) => problem.code === ProblemCode.RESULT_UNBOUND)) delete held.result; // said already
-	for (const [key, code] of Object.entries(held)) {
-		if (!(key in check.checkedFiles)) problems.push({ code, message: `${key} was not checked` });
-	}
-	if (request !== null) {
-		for (const said of await requestProblems(event, request, output)) problems.push({ code: ProblemCode.REQUEST_MISMATCH, message: said });
-	}
-	if (problems.length > 0) {
-		throw verificationError(headline ?? `The answer of ${source} does not hold to its own custody record.`, problems);
-	}
-	const payload: Payload | null =
-		handed === null || name === null
-			? null
-			: {
-					name,
-					filename: handed.filename,
-					contentType: handed.contentType ?? 'application/octet-stream',
-					sha256: String(bound[0][1]),
-					bytes: handed.bytes
-				};
-	return { event: event as unknown as InferenceEvent, payload };
 }
 
 /** A whole-number request member within the bounds the API holds it to, said before anything is sent. */
@@ -436,51 +227,28 @@ function isTerminalStatus(state: string): boolean {
 }
 
 /**
- * Asks the API whether it is open: one GET request to `/v1/status`.
+ * Asks the API whether it is open: one GET request to `/v1/status`, sent and read as `MilliframeClient.status()` does.
  *
- * Nothing about you or your machine is sent beyond what any HTTP request
- * carries. Rejects with a `MilliframeError` if the API cannot be reached or
- * answers with anything but a status.
+ * Nothing about you or your machine is sent beyond what any HTTP request carries: no API key, whatever
+ * `MILLIFRAME_API_KEY` holds, and no retry. Rejects with a `MilliframeError` if the API cannot be reached or answers with
+ * anything but a status (an `ApiError` for an error status).
  */
 export async function status(options: StatusOptions = {}): Promise<Status> {
-	const base = options.baseUrl ?? BASE_URL;
-	if (!/^https?:\/\//.test(base)) {
-		throw new MilliframeError(`${JSON.stringify(base)} is not an http or https address.`);
-	}
-	const url = base.replace(/\/+$/, '') + '/v1/status';
-	const send = options.fetch ?? globalThis.fetch;
+	const client = new MilliframeClient({
+		baseUrl: options.baseUrl ?? BASE_URL,
+		timeoutMs: options.timeoutMs ?? 10_000,
+		fetch: options.fetch,
+		maxRetries: 0
+	});
+	const { status: state, message, open } = await client.status();
+	return { status: state, message, open };
+}
 
-	let response: Response;
-	try {
-		response = await send(url, {
-			headers: { accept: 'application/json' },
-			signal: AbortSignal.timeout(options.timeoutMs ?? 10_000)
-		});
-	} catch (cause) {
-		const reason = cause instanceof Error ? cause.message : String(cause);
-		throw new MilliframeError(`${url} could not be reached: ${reason}`, { cause });
-	}
-	if (!response.ok) {
-		throw new MilliframeError(`${url} answered with HTTP ${response.status}.`);
-	}
-
-	let body: unknown;
-	try {
-		body = await response.json();
-	} catch (cause) {
-		throw new MilliframeError(`${url} did not answer with JSON.`, { cause });
-	}
-	if (
-		typeof body !== 'object' ||
-		body === null ||
-		Array.isArray(body) ||
-		typeof (body as Record<string, unknown>).status !== 'string' ||
-		typeof (body as Record<string, unknown>).message !== 'string'
-	) {
-		throw new MilliframeError(`${url} answered without a status.`);
-	}
-	const { status: state, message } = body as { status: string; message: string };
-	return { status: state, message, open: state === 'ok' };
+/** The names of the options given: any value but `undefined` or `null`, and a flag only when true (false asks for nothing). */
+function given(options: Record<string, unknown>): string[] {
+	return Object.entries(options)
+		.filter(([, value]) => value !== undefined && value !== null && value !== false)
+		.map(([name]) => name);
 }
 
 /**
@@ -522,6 +290,12 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			throw new ValidationError('transferTimeoutMs must be > 0.', { code: 'invalid_request' });
 		}
 
+		if (options.localAdapter !== undefined && runtime !== 'browser_wasm') {
+			throw new ValidationError(
+				"localAdapter is the pack a browser client (runtime: 'browser_wasm') runs; the Cloud API and a self-hosted server run files themselves.",
+				{ code: 'invalid_request' }
+			);
+		}
 		if (options.unixSocket !== undefined) {
 			if (runtime !== 'self_hosted') {
 				throw new ValidationError(
@@ -710,7 +484,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			// Read with every number literal kept, so that an event's result digest can be taken again from it.
 			return parseJson(text);
 		} catch (cause) {
-			throw new MilliframeError(`${url} did not answer with valid JSON.`, { cause });
+			throw new MilliframeError(`${url} did not answer with JSON.`, { cause });
 		}
 	}
 
@@ -1224,10 +998,25 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 
 	/**
 	 * Run analysis across Cloud API, self-hosted containers, or local browser WASM:
-	 * - `browser_wasm`: executes in-process via the attached `localAdapter` (`InferenceEvent`).
-	 * - `self_hosted`: posts raw bytes to `POST /v1/analyze` (`InferenceEvent`).
 	 * - `cloud`: uploads local bytes (if needed), submits `POST /v1/analyze` (`BatchJob`),
 	 *   and optionally polls to completion when `wait: true`.
+	 * - `self_hosted`: posts raw bytes to `POST /v1/analyze` (`InferenceEvent`).
+	 * - `browser_wasm`: executes in-process via the attached `localAdapter` (`InferenceEvent`).
+	 *
+	 * An option the runtime would leave unread is refused with `ValidationError` before anything is sent, never dropped:
+	 * - A Cloud job's own options (`preset`, `chunkSec`, `outputTtlSec`, `webhookUrl`, `maxDurationSec`, `sandbox`,
+	 *   `idempotencyKey`, `wait`, `pollIntervalMs`, `waitTimeoutMs`) on a self-hosted server or a browser pack, which
+	 *   analyze the data within the call and keep nothing; `sandbox` and `wait` only when true. `pollIntervalMs` and
+	 *   `waitTimeoutMs` on the Cloud as well, without `wait: true`.
+	 * - `sourceUri` off the Cloud, and a version pin (`modelVersions`, `model@version`) on a self-hosted server or a
+	 *   browser pack, which run the pack they mount (`status().models` names its version).
+	 * - On the Cloud API, which has none of them: a `mode` other than enforce, `sessionId` and `payload: true`.
+	 * - `output` says what a run delivers, and its custody record binds it (`'both'` on the Cloud by default). A
+	 *   self-hosted server delivers the event (`'json'`), and the payload as well under `payload: true` (`'both'`); a
+	 *   browser pack, the event: another `output` there is refused.
+	 *
+	 * `filename`, `contentType` and `mediaKind` say what the data is: the Cloud API reads them, a self-hosted server is
+	 * sent the content type, and a browser pack reads the data itself.
 	 *
 	 * Every event is held to what it says before it is returned (`semantics`): `ok` is the boolean its verdict fixes, a
 	 * refusal hands nothing on and recommends no release, no output is the input's own digest. An event from a
@@ -1242,46 +1031,118 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	 * the event to its own result digest and custody digest, the input to `input_sha256`, and the request it was sent
 	 * (packs, `modelOptions`, `mode`) to `params_sha256`, so a document made from other options than yours is refused;
 	 * doc-redact's terms are bound by their number, never hashed. Anything that does not hold throws
-	 * `VerificationError`. On a self-hosted server `output` is not sent: the server answers with the event, and with
-	 * the payload as well under `payload: true`.
+	 * `VerificationError`.
 	 */
 	analyze(options: AnalyzeOptions & { payload: true }): Promise<Analysis>;
 	analyze(options: AnalyzeOptions & { payload?: false }): Promise<AnalyzeResult<R>>;
 	analyze(options: AnalyzeOptions & PayloadOption): Promise<AnalyzeResult<R> | Analysis>;
 	async analyze(options: AnalyzeOptions & PayloadOption): Promise<AnalyzeResult<R> | Analysis> {
 		const mode = validateMode(options.mode ?? 'enforce');
-		validateOutput(options.output ?? 'both');
+		if (options.output !== undefined) validateOutput(options.output);
+		if (options.mediaKind !== undefined) validateMediaKind(options.mediaKind);
 		if (options.payload !== undefined && typeof options.payload !== 'boolean') {
 			throw new ValidationError('payload must be true or false.', { code: 'invalid_request' });
 		}
 		const payload = options.payload === true;
 
-		if (this.runtime === 'browser_wasm') {
-			if (!this.localAdapter) {
-				throw new LocalRuntimeError(
-					"runtime='browser_wasm' requires a mounted localAdapter (e.g. from WasmRuntime.mount(...))."
+		if (this.runtime === 'cloud') {
+			if (payload) {
+				throw new ValidationError(
+					'payload: true is for a self-hosted server. A Cloud job hands its payload on as an output of the job: ' +
+						"downloadOutput(job, { artifact: 'redacted_pdf' }) fetches it and checks its digest.",
+					{ code: 'invalid_request' }
 				);
 			}
-			if (options.data === undefined) {
-				throw new ValidationError("'data' is required for browser_wasm analysis.", { code: 'invalid_request' });
+			if (mode !== 'enforce' || options.sessionId !== undefined) {
+				// The Cloud API takes neither (it answers 422 to both): said here, never dropped in silence.
+				throw new ValidationError('mode and sessionId are settings of a self-hosted server; the Cloud API has neither.', {
+					code: 'invalid_request'
+				});
 			}
+			const unwaited = given({ pollIntervalMs: options.pollIntervalMs, waitTimeoutMs: options.waitTimeoutMs });
+			if (unwaited.length > 0 && options.wait !== true) {
+				const one = unwaited.length === 1;
+				throw new ValidationError(
+					`${unwaited.join(' and ')} only ${one ? 'says' : 'say'} how analyze() waits for the job: pass wait: true, or leave ${one ? 'it' : 'them'} out.`,
+					{ code: 'invalid_request' }
+				);
+			}
+			const job = await this.createJob(options);
+			if (options.wait) {
+				return (await this.waitForJob(job.job_id, {
+					pollIntervalMs: options.pollIntervalMs,
+					timeoutMs: options.waitTimeoutMs
+				})) as AnalyzeResult<R>;
+			}
+			return job as AnalyzeResult<R>;
+		}
+
+		// A self-hosted server and a browser pack: the data is analyzed within the call, and nothing is kept.
+		const here = this.runtime === 'self_hosted' ? 'a self-hosted server' : 'a browser pack';
+		const unread = given({
+			preset: options.preset,
+			chunkSec: options.chunkSec,
+			outputTtlSec: options.outputTtlSec,
+			webhookUrl: options.webhookUrl,
+			maxDurationSec: options.maxDurationSec,
+			sandbox: options.sandbox,
+			idempotencyKey: options.idempotencyKey,
+			wait: options.wait,
+			pollIntervalMs: options.pollIntervalMs,
+			waitTimeoutMs: options.waitTimeoutMs
+		});
+		if (unread.length > 0) {
+			const one = unread.length === 1;
+			throw new ValidationError(
+				`${unread.join(', ')} ${one ? 'is an option' : 'are options'} of a Cloud job (runtime: 'cloud'); ${here} analyzes the data ` +
+					`within the call and keeps nothing, so ${one ? 'it' : 'they'} would do nothing here.`,
+				{ code: 'invalid_request' }
+			);
+		}
+		if (options.sourceUri !== undefined) {
+			throw new ValidationError(`sourceUri names a file a Cloud job reads from storage; ${here} analyzes the data you pass.`, {
+				code: 'invalid_request'
+			});
+		}
+		if (options.data === undefined) {
+			throw new ValidationError(`'data' is required for ${this.runtime} analysis.`, { code: 'invalid_request' });
+		}
+		const delivered = payload ? 'both' : 'json';
+		if (options.output !== undefined && options.output !== delivered) {
+			throw new ValidationError(
+				`output: '${options.output}': ${here} answers with the event (output 'json')` +
+					(this.runtime === 'self_hosted' ? ", and with the payload a pack hands on as well under payload: true (output 'both')." : '.'),
+				{ code: 'invalid_request' }
+			);
+		}
+		// A server and a browser pack run the packs they mount: a pin, inline or in modelVersions, would select nothing.
+		const named = options.model !== undefined || options.models !== undefined;
+		const { models: resolvedModels, modelVersions: pins } = named
+			? normalizeModels({ model: options.model, models: options.models, modelVersions: options.modelVersions })
+			: { models: [] as string[], modelVersions: options.modelVersions };
+		if (pins !== undefined && Object.keys(pins).length > 0) {
+			throw new ValidationError(
+				`A version pin (modelVersions, or model@version) is resolved by the Cloud API; ${here} runs the pack it mounts, ` +
+					'and status().models names its version.',
+				{ code: 'invalid_request' }
+			);
+		}
+
+		if (this.runtime === 'browser_wasm') {
 			if (payload) {
 				throw new ValidationError(
 					'payload: true is for a self-hosted server; a browser pack answers with its event alone here.',
 					{ code: 'invalid_request' }
 				);
 			}
+			if (!this.localAdapter) {
+				throw new LocalRuntimeError(
+					"runtime='browser_wasm' requires a mounted localAdapter (e.g. from WasmRuntime.mount(...))."
+				);
+			}
 			const bytes = await normalizeBytes(options.data);
-			const modelSpec =
-				options.model !== undefined || options.models !== undefined
-					? normalizeModels({
-							model: options.model,
-							models: options.models,
-							modelVersions: options.modelVersions
-						}).models
-					: undefined;
 			const browserEvent = await this.localAdapter.analyze(bytes, {
-				models: modelSpec,
+				models: named ? resolvedModels : undefined,
 				modelOptions: options.modelOptions,
 				mode,
 				sessionId: options.sessionId
@@ -1291,81 +1152,39 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			return browserEvent as AnalyzeResult<R>;
 		}
 
-		if (this.runtime === 'self_hosted') {
-			if (options.sourceUri !== undefined) {
-				throw new ValidationError(
-					'Self-hosted HTTP POST /v1/analyze accepts raw bytes in data, not a remote sourceUri.',
-					{ code: 'invalid_request' }
-				);
-			}
-			if (options.data === undefined) {
-				throw new ValidationError("'data' is required for self-hosted analysis.", { code: 'invalid_request' });
-			}
-			const bytes = await normalizeBytes(options.data);
-			const resolvedModels =
-				options.model !== undefined || options.models !== undefined
-					? normalizeModels({
-							model: options.model,
-							models: options.models,
-							modelVersions: options.modelVersions
-						}).models
-					: [];
+		const bytes = await normalizeBytes(options.data);
+		const params = new URLSearchParams();
+		if (resolvedModels.length > 0) params.set('models', resolvedModels.join(','));
+		if (mode !== 'enforce') params.set('mode', mode);
+		const query = params.toString() ? `?${params.toString()}` : '';
 
-			const params = new URLSearchParams();
-			if (resolvedModels.length > 0) params.set('models', resolvedModels.join(','));
-			if (mode !== 'enforce') params.set('mode', mode);
-			const query = params.toString() ? `?${params.toString()}` : '';
-
-			const extraHeaders: Record<string, string> = {};
-			let sentOptions: string | undefined;
-			if (options.modelOptions) {
-				sentOptions = optionsHeader(options.modelOptions as Record<string, unknown>);
-				extraHeaders['x-mf-model-options'] = sentOptions;
-			}
-			if (options.sessionId) {
-				extraHeaders['x-mf-session-id'] = options.sessionId;
-			}
-			const contentType = options.contentType ?? guessContentType(options.filename) ?? 'application/octet-stream';
-			// What the server will read, read back before anything is sent: the request its receipt must bind.
-			const request: SentRequest = { models: resolvedModels, modelOptions: readOptionsBack(sentOptions), mode };
-
-			if (payload) {
-				return this.analyzeInParts(`/v1/analyze${query}`, bytes, contentType, extraHeaders, request);
-			}
-			const answer = await this.requestJson('POST', `/v1/analyze${query}`, {
-				rawBody: bytes,
-				authenticated: false,
-				contentType,
-				extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
-				retryable: false
-			});
-			// Its JSON answer binds the request with output json: held to what it says, its receipt, the input sent and
-			// the request sent.
-			const { event: verified } = await heldToCustody(answer, null, bytes, `${this.baseUrl}/v1/analyze`, request, 'json', false);
-			return verified as AnalyzeResult<R>;
+		const extraHeaders: Record<string, string> = {};
+		let sentOptions: string | undefined;
+		if (options.modelOptions) {
+			sentOptions = optionsHeader(options.modelOptions as Record<string, unknown>);
+			extraHeaders['x-mf-model-options'] = sentOptions;
 		}
+		if (options.sessionId) {
+			extraHeaders['x-mf-session-id'] = options.sessionId;
+		}
+		const contentType = options.contentType ?? guessContentType(options.filename) ?? 'application/octet-stream';
+		// What the server will read, read back before anything is sent: the request its receipt must bind.
+		const request: SentRequest = { models: resolvedModels, modelOptions: readOptionsBack(sentOptions), mode };
 
 		if (payload) {
-			throw new ValidationError(
-				'payload: true is for a self-hosted server. A Cloud job hands its payload on as an output of the job: ' +
-					"downloadOutput(job, { artifact: 'redacted_pdf' }) fetches it and checks its digest.",
-				{ code: 'invalid_request' }
-			);
+			return this.analyzeInParts(`/v1/analyze${query}`, bytes, contentType, extraHeaders, request);
 		}
-		if (mode !== 'enforce' || options.sessionId !== undefined) {
-			// The Cloud API takes neither (it answers 422 to both): said here, never dropped in silence.
-			throw new ValidationError('mode and sessionId are settings of a self-hosted server; the Cloud API has neither.', {
-				code: 'invalid_request'
-			});
-		}
-		const job = await this.createJob(options);
-		if (options.wait) {
-			return (await this.waitForJob(job.job_id, {
-				pollIntervalMs: options.pollIntervalMs,
-				timeoutMs: options.waitTimeoutMs
-			})) as AnalyzeResult<R>;
-		}
-		return job as AnalyzeResult<R>;
+		const answer = await this.requestJson('POST', `/v1/analyze${query}`, {
+			rawBody: bytes,
+			authenticated: false,
+			contentType,
+			extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
+			retryable: false
+		});
+		// Its JSON answer binds the request with output json: held to what it says, its receipt, the input sent and the
+		// request sent.
+		const { event: verified } = await heldToCustody(answer, null, bytes, `${this.baseUrl}/v1/analyze`, request, 'json', false);
+		return verified as AnalyzeResult<R>;
 	}
 
 	/**
@@ -1402,7 +1221,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			try {
 				eventValue = parseJson(body);
 			} catch (cause) {
-				throw new MilliframeError(`${url} did not answer with valid JSON.`, { cause });
+				throw new MilliframeError(`${url} did not answer with JSON.`, { cause });
 			}
 			return heldToCustody(eventValue, null, input, url, request, 'json');
 		}

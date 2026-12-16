@@ -1,7 +1,7 @@
 """Official Apache-2.0 Python client for Milliframe.
 
 Supports hosted Cloud API batch workflows, self-hosted ``--network=none``
-container servers, pluggable local Nano runtimes, webhook HMAC verification,
+container servers, the Milliframe CLI on this machine, webhook HMAC verification,
 and offline chain-of-custody SHA-256 verification with zero core runtime
 dependencies.
 """
@@ -25,7 +25,7 @@ from .errors import (
     ValidationError,
     VerificationError,
 )
-from .local import LocalNanoBackend, OnnxNanoBackend, SubprocessMfBackend
+from .local import LocalNanoBackend, SubprocessMfBackend
 from .semantics import Problem, semantic_problems
 from .types import (
     MAX_MEDIA_DURATION_SEC,
@@ -80,7 +80,6 @@ __all__ = [
     "LocalRuntimeError",
     "MilliframeError",
     "NotFoundError",
-    "OnnxNanoBackend",
     "Payload",
     "PaymentRequiredError",
     "PermissionDeniedError",

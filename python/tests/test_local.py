@@ -1,4 +1,4 @@
-"""Tests for local Nano backends (optional ONNX provider seam and local CLI subprocess)."""
+"""Tests for local runtimes: the Milliframe CLI (SubprocessMfBackend) and a runtime of your own (LocalNanoBackend)."""
 
 from __future__ import annotations
 
@@ -16,11 +16,11 @@ from typing import Any
 from milliframe import (
     Client,
     InferenceEvent,
+    LocalNanoBackend,
     LocalRuntimeError,
-    OnnxNanoBackend,
     SubprocessMfBackend,
     ValidationError,
-    sha256_bytes,
+    VerificationError,
 )
 
 
@@ -183,96 +183,64 @@ class LocalNanoTest(unittest.TestCase):
             with self.assertRaisesRegex(LocalRuntimeError, "printed an event this SDK cannot read"):
                 client.analyze(b"%PDF-1.7", model="doc-forensics")
 
-    def test_onnx_nano_missing_extras_guidance(self) -> None:
-        def fail_import(name: str) -> Any:
-            raise ImportError(f"No module named {name}")
+    def test_a_runtime_of_your_own_gets_the_call_as_made(self) -> None:
+        """A LocalNanoBackend of your own is handed every option of the call, a pin and a session included (it may
+        honour them; the CLI refuses both), and what it returns is held to what it says."""
+        calls: list[dict[str, Any]] = []
 
-        backend = OnnxNanoBackend(_importer=fail_import)
-        client = Client(runtime="local_nano", local_backend=backend)
-        st = client.status()
-        self.assertFalse(st.open)
-        self.assertIn("milliframe[local]", st.message)
+        class Own(LocalNanoBackend):
+            answer: dict[str, Any] = _fake_local_event("pii-video")
 
-        with self.assertRaisesRegex(LocalRuntimeError, r"milliframe\[local\]"):
-            client.analyze(b"sample-frame", model="pii-video")
+            def analyze(self, **request: Any) -> InferenceEvent:
+                calls.append(request)
+                return InferenceEvent.from_dict(self.answer)
 
-    def test_onnx_nano_weight_hash_verification_and_runner(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            weight_path = Path(tmpdir) / "nano_weights.bin"
-            weight_bytes = b"mock-nano-weights-payload"
-            weight_path.write_bytes(weight_bytes)
-            good_hash = sha256_bytes(weight_bytes)
-
-            captured: dict[str, Any] = {}
-
-            def runner(**kwargs: Any) -> dict[str, Any]:
-                captured.update(kwargs)
-                return _fake_local_event("pii-video")
-
-            backend = OnnxNanoBackend(
-                model_paths={"pii-video": weight_path},
-                expected_sha256={"pii-video": good_hash},
-                runner=runner,
-                _importer=lambda _name: object(),
-            )
-            client = Client(runtime="local_nano", local_backend=backend)
-            self.assertTrue(client.status().open)
-
-            event = client.analyze(b"frame-bytes", model="pii-video@2027.01", mode="shadow")
-            assert isinstance(event, InferenceEvent)
-            self.assertEqual(event.delivery_mode, "local_nano")
+        client = Client(runtime="local_nano", local_backend=Own())
+        self.assertTrue(client.status().open)
+        self.assertEqual(client.health(), {"status": "ok", "delivery_mode": "local_nano"})
+        with tempfile.TemporaryDirectory() as folder:
+            event = client.analyze(b"frame-bytes", model="pii-video@2027.01", mode="shadow", session_id="sess_own_1", output_dir=folder)
             self.assertTrue(event.ok)
-            self.assertEqual(captured["models"], ["pii-video"])
-            self.assertEqual(captured["model_versions"], {"pii-video": "2027.01"})
-            self.assertEqual(captured["mode"], "shadow")
-
-            # Hash mismatch must fail closed.
-            bad_backend = OnnxNanoBackend(
-                model_paths={"pii-video": weight_path},
-                expected_sha256={"pii-video": "sha256:" + "0" * 64},
-                runner=runner,
-                _importer=lambda _name: object(),
+            self.assertEqual(
+                calls[-1],
+                {
+                    "data": b"frame-bytes",
+                    "file_path": None,
+                    "models": ["pii-video"],
+                    "model_versions": {"pii-video": "2027.01"},
+                    "model_options": None,
+                    "mode": "shadow",
+                    "output": "both",
+                    "output_dir": Path(folder),
+                    "session_id": "sess_own_1",
+                },
             )
-            bad_client = Client(runtime="local_nano", local_backend=bad_backend)
-            with self.assertRaisesRegex(LocalRuntimeError, "SHA-256 mismatch"):
-                bad_client.analyze(b"frame-bytes", model="pii-video")
-            # ...and status() says so before analyze() is ever tried.
-            bad_status = bad_client.status()
-            self.assertFalse(bad_status.open)
-            self.assertIn("expected_sha256", bad_status.message)
+        # With no folder to write into, what the run delivers is the event alone: output json.
+        client.analyze(b"frame-bytes", model="pii-video")
+        self.assertEqual((calls[-1]["output"], calls[-1]["output_dir"]), ("json", None))
+        # An event that contradicts itself is refused, wherever it came from.
+        Own.answer = {**_fake_local_event("pii-video"), "ok": False}
+        with self.assertRaisesRegex(VerificationError, "contradicts itself"):
+            client.analyze(b"frame-bytes", model="pii-video")
 
-    def test_onnx_nano_status_is_ready_only_when_analyze_could_run(self) -> None:
-        """status() said "ready" for a weights file that did not exist, and for weights no runner executes."""
-        extras = {"_importer": lambda _name: object()}
-        with tempfile.TemporaryDirectory() as tmpdir:
-            missing = Path(tmpdir) / "nano-weights.bin"
-            st = OnnxNanoBackend(model_paths={"pii-video": missing}, runner=lambda **_: _fake_local_event(), **extras).status()
-            self.assertFalse(st.open)
-            self.assertEqual(st.status, "unavailable")
-            self.assertIn("does not exist", st.message)
-            self.assertIn(str(missing), st.message)
-            self.assertEqual(st.raw["weight_problems"], [f"pii-video: {missing} does not exist"])
+    def test_a_local_client_with_no_runtime_says_so(self) -> None:
+        """No runtime is made up for a local client: it says what to pass, and runs nothing."""
+        client = Client(runtime="local_nano")
+        self.assertIsNone(client.local_backend)
+        state = client.status()
+        self.assertFalse(state.open)
+        self.assertEqual((state.status, state.delivery_mode), ("unavailable", "local_nano"))
+        self.assertIn("local_backend=SubprocessMfBackend(packs=[...])", state.message)
+        self.assertEqual(client.health(), {"status": "unavailable", "delivery_mode": "local_nano"})
+        with self.assertRaisesRegex(LocalRuntimeError, "none is configured"):
+            client.analyze(b"%PDF-1.7", model="doc-forensics")
 
-            missing.write_bytes(b"weights")
-            no_runner = OnnxNanoBackend(model_paths={"pii-video": missing}, **extras).status()
-            self.assertFalse(no_runner.open)
-            self.assertIn("no runner is attached", no_runner.message)
-            with self.assertRaisesRegex(LocalRuntimeError, "no model execution runner"):
-                Client(runtime="local_nano", local_backend=OnnxNanoBackend(model_paths={"pii-video": missing}, **extras)).analyze(
-                    b"frame", model="pii-video"
-                )
-
-            ready = OnnxNanoBackend(
-                model_paths={"pii-video": missing},
-                expected_sha256={"pii-video": sha256_bytes(b"weights")},
-                runner=lambda **_: _fake_local_event(),
-                **extras,
-            ).status()
-            self.assertTrue(ready.open)
-            self.assertEqual(ready.raw["configured_models"], ["pii-video"])
-
-            # A runner alone (no weights of the SDK's to check) is ready: analyze() runs it.
-            self.assertTrue(OnnxNanoBackend(runner=lambda **_: _fake_local_event(), **extras).status().open)
+    def test_a_local_runtime_belongs_to_a_local_client(self) -> None:
+        backend = SubprocessMfBackend(packs=["doc-forensics.mfpack"])
+        for runtime in ("cloud", "self_hosted"):
+            with self.subTest(runtime=runtime):
+                with self.assertRaisesRegex(ValidationError, "local_backend is what a local client"):
+                    Client(api_key="mf_key", runtime=runtime, local_backend=backend)
 
     def test_subprocess_mf_backend_missing_binary_and_execution(self) -> None:
         missing = SubprocessMfBackend(mf_bin="definitely-missing-milliframe-cli-binary")
@@ -333,9 +301,40 @@ class LocalNanoTest(unittest.TestCase):
             self.assertNotIn("Jane Roe", "".join(traceback.format_exception(type(error), error, error.__traceback__)))
 
     def test_local_nano_rejects_remote_uri(self) -> None:
+        # An argument the runtime does not take is a ValidationError, as on a self-hosted server: said before the
+        # missing runtime is.
         client = Client(runtime="local_nano")
-        with self.assertRaises(LocalRuntimeError):
+        with self.assertRaisesRegex(ValidationError, "source_uri"):
             client.analyze(source_uri="https://example.com/clip.mp4", model="pii-video")
+
+    def test_the_cli_is_ready_only_with_packs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stub, _ = _stand_in(Path(tmpdir))
+            state = SubprocessMfBackend(mf_bin=str(stub)).status()
+            self.assertFalse(state.open)
+            self.assertIn("packs=[...]", state.message)
+            self.assertTrue(SubprocessMfBackend(packs=["doc-forensics.mfpack"], mf_bin=str(stub)).status().open)
+
+    def test_the_cli_refuses_what_it_cannot_take(self) -> None:
+        """The CLI runs the pack files it is given and names each session after its file: a pin or a session ID would be
+        dropped, so each is refused before the CLI starts."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            stub, record = _stand_in(tmp)
+            pack_file = tmp / "doc-redact.mfpack"
+            pack_file.write_bytes(b"pack")
+            client = Client(runtime="local_nano", local_backend=SubprocessMfBackend(packs=[pack_file], mf_bin=str(stub)))
+            refused = (
+                ({"model": "doc-redact@2026.12"}, "version pin \\(doc-redact@2026.12\\)"),
+                ({"model": "doc-redact", "model_versions": {"doc-redact": "latest-stable"}}, "version pin"),
+                ({"model": "doc-redact", "session_id": "sess_0001"}, "takes no session_id"),
+            )
+            for asked, words in refused:
+                for payload in (False, True):
+                    with self.subTest(asked=asked, payload=payload):
+                        with self.assertRaisesRegex(ValidationError, words):
+                            client.analyze(b"%PDF-1.7\n", payload=payload, **asked)
+            self.assertFalse(record.exists())
 
 
 @unittest.skipIf(os.name != "posix", "the stand-in CLI is a script with a shebang")

@@ -3,8 +3,10 @@
 An agent built with the Vercel AI SDK hands the model whatever its tools return. A fetched page can carry an HTML comment written for the model, and a tool result can carry Unicode tag characters that spell an instruction and show up as nothing on screen. milliframe-ai-sdk runs each tool result through agent-payload-cdr, Milliframe's payload sanitizer, before the model reads it. The check runs on your own Milliframe server or on the Milliframe Cloud API.
 
 ```sh
-npm install milliframe-ai-sdk
+npm install milliframe milliframe-ai-sdk
 ```
+
+`milliframe` is a peer dependency (0.3): the package works with your app's own copy, so an answer that does not hold is recognised as one whichever client made it.
 
 ```ts
 import { generateText } from 'ai';

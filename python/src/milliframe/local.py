@@ -1,19 +1,18 @@
-"""Pluggable local runtime backends for offline Nano and CLI execution."""
+"""Local runtimes for ``Client(runtime="local_nano")``: the Milliframe CLI (:class:`SubprocessMfBackend`), and the
+interface a runtime of your own implements (:class:`LocalNanoBackend`)."""
 
 from __future__ import annotations
 
-import importlib
 import json
 import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .errors import LocalRuntimeError, ValidationError
 from .types import InferenceEvent, Status
-from .verification import sha256_file
 
 #: What stands in an error for the line the CLI was given on standard input, should it repeat it: the line holds the
 #: options, doc-redact's terms among them.
@@ -24,6 +23,8 @@ _LARGEST_INT = (1 << 63) - 1
 
 #: How a CLI from before ``--files-from -`` refuses it: it looks for a file named ``-``.
 _DASH_AS_FILE = re.compile(r"^(?:mf: )?-: ", re.M)
+
+_NO_PACKS = "SubprocessMfBackend requires at least one verified pack path via packs=[...]."
 
 
 def _beyond_the_cli(value: Any) -> bool:
@@ -81,6 +82,24 @@ def _files_from_line(path: Path, model_options: Mapping[str, Any] | None) -> byt
     return (text + "\n").encode("ascii")
 
 
+def _refuse_untaken(model_versions: Mapping[str, str] | None, session_id: str | None) -> None:
+    """Refuse what the CLI has no way to take, before it starts, rather than run without it: it runs the pack files it
+    is given, whatever a pin names, and names each event's session after the file it read."""
+    if model_versions:
+        pins = ", ".join(f"{model}@{version}" for model, version in sorted(model_versions.items()))
+        raise ValidationError(
+            f"The Milliframe CLI runs the pack files it is given (packs=[...]), so a version pin ({pins}) selects "
+            "nothing there: give it the pack file of that version.",
+            code="invalid_request",
+        )
+    if session_id is not None:
+        raise ValidationError(
+            "The Milliframe CLI names each event's session after the file it read and takes no session_id: that is a "
+            "self-hosted server's (x-mf-session-id).",
+            code="invalid_request",
+        )
+
+
 def _unrepeated(said: str, line: bytes) -> tuple[str, bool]:
     """The CLI's words with the line it was sent left out, as written or as quoted, and whether it was there.
 
@@ -98,7 +117,13 @@ def _unrepeated(said: str, line: bytes) -> tuple[str, bool]:
 
 
 class LocalNanoBackend:
-    """Abstract interface for local in-process or CLI-backed Milliframe runtimes."""
+    """What ``Client(runtime="local_nano", local_backend=...)`` runs files through.
+
+    :class:`SubprocessMfBackend` is the one Milliframe ships: the Milliframe CLI on this machine. Subclass this to run
+    files through a runtime of your own (a test double, say): implement :meth:`analyze`, and :meth:`analyze_payload`
+    where it hands a payload back. The client holds every event a backend returns to what it says and, where it
+    carries a receipt, to that receipt and the input.
+    """
 
     def status(self) -> Status:
         """Report local backend readiness."""
@@ -152,7 +177,8 @@ class SubprocessMfBackend(LocalNanoBackend):
 
     The file and its ``model_options`` reach the CLI on its standard input (``mf analyze --files-from -``), never on its
     command line: other users of the machine can read a command line, and doc-redact's options name what a document is
-    redacted of.
+    redacted of. The CLI runs the pack files in ``packs`` and states its own session ID, so a version pin
+    (``model_versions``, ``model@version``) or a ``session_id`` is refused with :class:`ValidationError`, never dropped.
     """
 
     def __init__(
@@ -181,8 +207,11 @@ class SubprocessMfBackend(LocalNanoBackend):
         )
 
     def status(self) -> Status:
+        """Ready only when :meth:`analyze` could run: the CLI is found and at least one pack file is given."""
         try:
             binary = self._resolve_binary()
+            if not self.packs:
+                raise LocalRuntimeError(_NO_PACKS)
         except LocalRuntimeError as err:
             return Status(
                 status="unavailable",
@@ -210,7 +239,7 @@ class SubprocessMfBackend(LocalNanoBackend):
         output_dir: Path | None,
         session_id: str | None,
     ) -> InferenceEvent:
-        del model_versions, session_id
+        _refuse_untaken(model_versions, session_id)
         printed = self._run(
             data=data,
             file_path=file_path,
@@ -237,7 +266,7 @@ class SubprocessMfBackend(LocalNanoBackend):
         session_id: str | None,
     ) -> tuple[dict[str, Any], tuple[str, bytes] | None]:
         """``mf analyze`` with a fresh ``--out-dir``: the CLI writes a document pack's payload there, and nothing else."""
-        del model_versions, session_id
+        _refuse_untaken(model_versions, session_id)
         with tempfile.TemporaryDirectory(prefix="milliframe_payload_") as folder:
             out_dir = Path(folder)
             event = self._run(
@@ -272,9 +301,7 @@ class SubprocessMfBackend(LocalNanoBackend):
         """Run ``mf analyze`` once and return the event it printed, as it printed it."""
         binary = self._resolve_binary()
         if not self.packs:
-            raise LocalRuntimeError(
-                "SubprocessMfBackend requires at least one verified pack path via packs=[...]."
-            )
+            raise LocalRuntimeError(_NO_PACKS)
         problem = _unsendable(model_options, models) if model_options else None
         if problem is not None:
             raise ValidationError(problem, code="invalid_request")
@@ -354,182 +381,3 @@ class SubprocessMfBackend(LocalNanoBackend):
                     temp_file.unlink()
                 except OSError:
                     pass
-
-
-class OnnxNanoBackend(LocalNanoBackend):
-    """Optional local Nano provider seam powered by ``milliframe[local]``.
-
-    Core ``milliframe`` keeps zero runtime dependencies. Install optional local
-    extras (``pip install "milliframe[local]"``) and supply verified model
-    weights (or a custom runner) to run local Nano inference in-process.
-    """
-
-    REQUIRED_EXTRAS = ("onnxruntime", "numpy", "PIL")
-
-    def __init__(
-        self,
-        *,
-        model_paths: Mapping[str, str | Path] | None = None,
-        expected_sha256: Mapping[str, str] | None = None,
-        runner: Callable[..., InferenceEvent | Mapping[str, Any]] | None = None,
-        providers: Sequence[str] = ("CPUExecutionProvider",),
-        _importer: Callable[[str], Any] = importlib.import_module,
-    ) -> None:
-        self.model_paths = {k: Path(v) for k, v in (model_paths or {}).items()}
-        self.expected_sha256 = dict(expected_sha256 or {})
-        self.runner = runner
-        self.providers = tuple(providers)
-        self._importer = _importer
-
-    def _missing_extras(self) -> list[str]:
-        missing: list[str] = []
-        for module_name in self.REQUIRED_EXTRAS:
-            try:
-                self._importer(module_name)
-            except ImportError:
-                missing.append(module_name)
-        return missing
-
-    def _weight_problems(self) -> list[str]:
-        """What :meth:`analyze` would refuse in the configured weights: a file that is not there, or
-        whose SHA-256 is not the one given in ``expected_sha256`` (read once a call, when one is given)."""
-        problems: list[str] = []
-        for model_id, weight_path in sorted(self.model_paths.items()):
-            if not weight_path.is_file():
-                problems.append(f"{model_id}: {weight_path} does not exist")
-                continue
-            expected = self.expected_sha256.get(model_id)
-            if expected is not None and sha256_file(weight_path) != expected:
-                problems.append(f"{model_id}: {weight_path} is not the file expected_sha256 names")
-        return problems
-
-    def status(self) -> Status:
-        """Ready only when :meth:`analyze` could run: the extras import, every configured weight
-        file exists (and matches ``expected_sha256`` where one is given), and a runner is attached."""
-        missing = self._missing_extras()
-        if missing:
-            msg = (
-                f"Optional local Nano dependencies missing ({', '.join(missing)}). "
-                'Install them with: pip install "milliframe[local]"'
-            )
-            return Status(
-                status="unavailable",
-                message=msg,
-                delivery_mode="local_nano",
-                raw={"status": "unavailable", "missing_extras": missing, "delivery_mode": "local_nano"},
-            )
-        if not self.model_paths and self.runner is None:
-            msg = "Local Nano extras are installed, but no local model weight paths are configured yet."
-            return Status(
-                status="unavailable",
-                message=msg,
-                delivery_mode="local_nano",
-                raw={"status": "unavailable", "configured_models": [], "delivery_mode": "local_nano"},
-            )
-        problems = self._weight_problems()
-        if problems:
-            return Status(
-                status="unavailable",
-                message="Local Nano weights are not usable: " + "; ".join(problems) + ".",
-                delivery_mode="local_nano",
-                raw={
-                    "status": "unavailable",
-                    "weight_problems": problems,
-                    "configured_models": sorted(self.model_paths),
-                    "delivery_mode": "local_nano",
-                },
-            )
-        if self.runner is None:
-            return Status(
-                status="unavailable",
-                message=(
-                    "Local Nano weights are in place, but no runner is attached to execute them: pass runner=..., "
-                    "use SubprocessMfBackend with the Milliframe CLI, or connect to a self-hosted server via "
-                    "Client.from_local_server(...)."
-                ),
-                delivery_mode="local_nano",
-                raw={
-                    "status": "unavailable",
-                    "runner": None,
-                    "configured_models": sorted(self.model_paths),
-                    "delivery_mode": "local_nano",
-                },
-            )
-        return Status(
-            status="ok",
-            message=f"Local Nano runtime ready ({len(self.model_paths)} configured model(s)).",
-            delivery_mode="local_nano",
-            raw={
-                "status": "ok",
-                "providers": list(self.providers),
-                "configured_models": sorted(self.model_paths),
-                "delivery_mode": "local_nano",
-            },
-        )
-
-    def analyze(
-        self,
-        *,
-        data: bytes | None,
-        file_path: Path | None,
-        models: list[str],
-        model_versions: dict[str, str] | None,
-        model_options: dict[str, Any] | None,
-        mode: str,
-        output: str,
-        output_dir: Path | None,
-        session_id: str | None,
-    ) -> InferenceEvent:
-        missing = self._missing_extras()
-        if missing:
-            raise LocalRuntimeError(
-                f"Local Nano inference requires optional packages ({', '.join(missing)}) that are not installed. "
-                'Install them with `pip install "milliframe[local]"`, or connect to a self-hosted container with '
-                "`Client.from_local_server(...)`."
-            )
-
-        for model_id in models:
-            weight_path = self.model_paths.get(model_id)
-            if weight_path is None:
-                if self.runner is None:
-                    raise LocalRuntimeError(
-                        f"No local Nano weights are configured for model {model_id!r}. "
-                        "Pass model_paths={...} pointing to verified Nano weights, or use Client(runtime='cloud') "
-                        "or Client.from_local_server(...)."
-                    )
-                continue
-            if not weight_path.is_file():
-                raise LocalRuntimeError(f"Configured weights for {model_id!r} do not exist: {weight_path}")
-            expected = self.expected_sha256.get(model_id)
-            if expected is not None:
-                actual = sha256_file(weight_path)
-                if actual != expected:
-                    raise LocalRuntimeError(
-                        f"SHA-256 mismatch for local weights of {model_id!r}: expected {expected}, got {actual}."
-                    )
-
-        if self.runner is None:
-            raise LocalRuntimeError(
-                "In-process Nano weights are verified, but no model execution runner is attached yet. "
-                "Provide a custom runner=... callback, use SubprocessMfBackend with the Milliframe CLI, "
-                "or connect to a self-hosted server via Client.from_local_server(...)."
-            )
-
-        result = self.runner(
-            data=data,
-            file_path=file_path,
-            models=models,
-            model_versions=model_versions,
-            model_options=model_options,
-            mode=mode,
-            output=output,
-            output_dir=output_dir,
-            session_id=session_id,
-            providers=self.providers,
-            model_paths=dict(self.model_paths),
-        )
-        if isinstance(result, InferenceEvent):
-            return result
-        if isinstance(result, Mapping):
-            return InferenceEvent.from_dict(result)
-        raise LocalRuntimeError("Local Nano runner returned an invalid result object.")

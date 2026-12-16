@@ -23,9 +23,9 @@ from milliframe import (
     Analysis,
     Client,
     InferenceEvent,
+    LocalNanoBackend,
     LocalRuntimeError,
     MilliframeError,
-    OnnxNanoBackend,
     Payload,
     SubprocessMfBackend,
     ValidationError,
@@ -426,10 +426,10 @@ class RequestHeldTest(unittest.TestCase):
         self.assertEqual(sent, '{"doc-redact":{"deny_terms":["a\\u007fb c","Zo\\u00eb"]}}')
 
     def test_more_packs_than_can_be_ordered_must_be_named(self) -> None:
-        from milliframe.client import _request_problems, _SentRequest
+        from milliframe._custody import SentRequest, request_problems
 
         event = {"custody": {"params_sha256": "sha256:" + "0" * 64}, "models": {f"pack-{n}": {} for n in range(7)}}
-        problems = _request_problems(event, _SentRequest((), None, "enforce"), "both")
+        problems = request_problems(event, SentRequest((), None, "enforce"), "both")
         self.assertEqual(len(problems), 1)
         self.assertIn("7 packs ran that the call did not name", problems[0])
         self.assertIn("name them", problems[0])
@@ -490,8 +490,8 @@ class PayloadFromTheCliTest(unittest.TestCase):
             client.analyze(self.source, model="doc-redact", payload=True)
 
     def test_other_local_backends_say_they_hand_nothing_back(self) -> None:
-        client = Client(runtime="local_nano", local_backend=OnnxNanoBackend(runner=lambda **_: {}))
-        with self.assertRaisesRegex(LocalRuntimeError, "hands no payload back"):
+        client = Client(runtime="local_nano", local_backend=LocalNanoBackend())
+        with self.assertRaisesRegex(LocalRuntimeError, "LocalNanoBackend hands no payload back"):
             client.analyze(b"%PDF-1.7\n", model="doc-redact", payload=True)
         cli = Client(runtime="local_nano", local_backend=SubprocessMfBackend(packs=["x.mfpack"], mf_bin=str(self._cli(True))))
         with self.assertRaisesRegex(ValidationError, "output_dir"):

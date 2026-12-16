@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import milliframe
-from milliframe import MilliframeError, Status, status
+from milliframe import MilliframeError, ServiceUnavailableError, Status, status
 
 NOT_OPEN = {"status": "not_open", "message": "The API is not open yet."}
 
@@ -75,6 +77,20 @@ class StatusTest(unittest.TestCase):
             self.answer(code, {"error": "x", "message": "y"})
             with self.assertRaisesRegex(MilliframeError, f"HTTP {code}"):
                 status(base_url=self.base)
+
+    def test_an_error_code_is_the_clients_own_error_and_is_asked_once(self) -> None:
+        # status() is the client's GET /v1/status: an error status is the typed error, never retried.
+        self.answer(503, {"error": "not_open", "message": "The API is not open yet."})
+        with self.assertRaises(ServiceUnavailableError) as caught:
+            status(base_url=self.base)
+        self.assertEqual((caught.exception.status_code, caught.exception.code), (503, "not_open"))
+        self.assertEqual(len(self.server.seen), 1)  # type: ignore[attr-defined]
+
+    def test_no_key_is_sent_whatever_the_environment_holds(self) -> None:
+        with patch.dict(os.environ, {"MILLIFRAME_API_KEY": "mf_key_from_the_environment"}):
+            status(base_url=self.base)
+        _, headers = self.server.seen[-1]  # type: ignore[attr-defined]
+        self.assertNotIn("Authorization", headers)
 
     def test_not_json_is_an_error(self) -> None:
         self.answer(200, b"<html>hello</html>")

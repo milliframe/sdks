@@ -3,7 +3,7 @@
 Official `Apache-2.0` Python client for [Milliframe](https://milliframe.com?ref=pypi_milliframe): compact specialist models for video, audio, image, and document analysis behind one API.
 
 - **Zero core runtime dependencies** (Python 3.9+ standard library only).
-- **One interface across runtimes:** Hosted Cloud API (**Zero training on customer uploads**), self-hosted `--network=none` containers, and pluggable local `Nano` execution.
+- **One interface across runtimes:** Hosted Cloud API (**Zero training on customer uploads**), self-hosted `--network=none` containers, and the Milliframe CLI on your machine.
 - **Built-in offline verification:** Canonical SHA-256 chain-of-custody verification and constant-time HMAC-SHA256 webhook verification.
 - **Fails closed:** an answer that contradicts itself, a refusal that hands a file on, or an input handed back as a transformed output is refused before you can use it, and a job's receipt is verified before anything is downloaded.
 
@@ -11,12 +11,6 @@ Official `Apache-2.0` Python client for [Milliframe](https://milliframe.com?ref=
 
 ```sh
 pip install "milliframe>=0.3.0"
-```
-
-For optional local `Nano` inference helpers (never required for Cloud or self-hosted servers):
-
-```sh
-pip install "milliframe[local]>=0.3.0"
 ```
 
 ## Quickstart
@@ -98,31 +92,20 @@ The server sends the file beside the event. Before `analyze` returns, the client
 
 With `--listen 127.0.0.1:8080` in place of `--unix`, use `Client.from_local_server("http://127.0.0.1:8080")` from a container that joins the server's network (`docker run --rm --network=container:mf ...`): a `--network=none` container publishes no port.
 
-### Local `Nano` / CLI execution
+### The Milliframe CLI on your machine
 
 ```python
-from milliframe import Client, OnnxNanoBackend, SubprocessMfBackend
+from milliframe import Client, SubprocessMfBackend
 
-# Option A: Delegate to the local Milliframe CLI with verified pack files
-# (Pro packs also require license_path="licence.jwt" or MF_LICENSE_PATH)
+# Pro packs also require license_path="licence.jwt" or MF_LICENSE_PATH
 cli_client = Client(
     runtime="local_nano",
     local_backend=SubprocessMfBackend(packs=["doc-forensics-2026.12.0.mfpack"]),
 )
-
-# Option B: Optional in-process Nano seam (requires pip install "milliframe[local]>=0.3.0"):
-# your runner executes the weights; status() is ready once every file exists and a runner is attached
-def my_runner(**request):
-    raise NotImplementedError("run the Nano weights in request['model_paths'] on request['data'] or request['file_path']")
-
-nano_client = Client(
-    runtime="local_nano",
-    local_backend=OnnxNanoBackend(model_paths={"pii-video": "nano-weights.bin"}, runner=my_runner),
-)
-print(nano_client.status().message)
+event = cli_client.analyze(file="invoice.pdf", model="doc-forensics")
 ```
 
-`SubprocessMfBackend` runs `mf analyze` once a call and gives it the file and your `model_options` on its standard input, never on its command line: any user of the machine can read a command line (`ps`), and doc-redact's options name what a document is redacted of. With `output_dir`, the CLI writes what `output` asks for and its receipt binds that: `"both"` (the default) writes the file a pack hands on, and `"json"` writes none.
+`SubprocessMfBackend` runs `mf analyze` once a call and gives it the file and your `model_options` on its standard input, never on its command line: any user of the machine can read a command line (`ps`), and doc-redact's options name what a document is redacted of. With `output_dir`, the CLI writes what `output` asks for and its receipt binds that: `"both"` (the default) writes the file a pack hands on, and `"json"` writes none. It runs the pack files it is given and names each session after the file, so a version pin (`model@version`) or a `session_id` is refused rather than dropped. To stand in for the CLI (in tests, say), subclass `LocalNanoBackend` and pass it as `local_backend`.
 
 ### Offline custody digest & webhook verification
 
@@ -150,6 +133,8 @@ def is_from_milliframe(raw_body: bytes, headers: dict) -> bool:
 - `create_job`'s answer states what the job reserves while it runs (`job.reserved`, a `Reserved`) beside `funding`, `watermark` and `max_duration_sec`; `quote_id`, `ceiling_usd` and `hold_usd` are gone, and `JobBilling.billed_usd` is `0.0`.
 - `PaymentRequiredError` says how far short a job is: `unit`, `needed`, `plan_left`, `packs_left` and `resets_on`.
 - A Sandbox month that is used up (429 `sandbox_quota_exceeded`) is not asked again, `health()` on the Cloud API raises `ValidationError` before sending (the Cloud API has no `/health`, and `status()` says whether it is open), and a version pin's patch has one to four digits, as the API takes it.
+- `analyze()` raises `ValidationError` for an option the runtime would leave unread, where it dropped it before: a Cloud job's own options (`webhook_url`, `max_duration_sec`, `sandbox=True`, `wait=True`, `preset`, ...) on a self-hosted server or the CLI, `output_dir` off the CLI, a version pin on a self-hosted server, and an `output` other than what the answer binds. `poll_interval` and `wait_timeout` need `wait=True`; `output`, `poll_interval` and `wait_timeout` default to `None`, the runtime's own.
+- `OnnxNanoBackend` and the `milliframe[local]` extra are gone: they installed onnxruntime, numpy and Pillow and ran nothing. `SubprocessMfBackend` (the Milliframe CLI) is the local runtime. A local client given no `local_backend` says so (`status()` is `unavailable`) instead of making one up, and `local_backend` on another runtime is refused.
 
 ## Error handling
 
@@ -165,7 +150,7 @@ Every exception inherits from `milliframe.MilliframeError`:
 - `ServiceUnavailableError` (HTTP `503`; `.code == "not_open"` while the hosted API is not open, raised at once and never retried)
 - `ApiError` (all HTTP errors including `5xx`, with `.status_code`, `.code`, `.reasons`, `.body`)
 - `JobTimeoutError` (polling timeout in `wait_for_job`)
-- `LocalRuntimeError` (missing local CLI, weights, or optional `milliframe[local]` extras)
+- `LocalRuntimeError` (no local runtime configured, the CLI not found, or a CLI run that failed)
 - `VerificationError` (an answer that does not hold to its custody record or contradicts itself, raised by `analyze` in place of a result, and by `download_output(job, ...)` before any request for a receipt that does not hold and after it for bytes the job does not bind; `.problems` lists each mismatch and `.codes` names each kind, such as `ok_contradicts_verdict`, `refusal_binds_output`, `input_as_output`, `output_unbound` or `key_family`)
 
 ## Enterprise licensing & custom rules

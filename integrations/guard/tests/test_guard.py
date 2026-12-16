@@ -14,7 +14,9 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from unittest.mock import patch
 
+import milliframe_guard.core as guard_core
 from milliframe import (
     Client,
     ConflictError,
@@ -142,7 +144,7 @@ class ConfigTest(unittest.TestCase):
     def test_a_guard_takes_only_a_client_it_can_use(self) -> None:
         with self.assertRaises(TypeError):
             Guard("http://127.0.0.1:8080")  # type: ignore[arg-type]
-        with self.assertRaisesRegex(GuardError, "runs no document pack"):
+        with self.assertRaisesRegex(GuardError, "no CLI to run a document pack through"):
             Guard(Client(runtime="local_nano"))
         self.assertIsNone(Client(api_key="k").local_backend)
         self.assertIsNone(Client.from_local_server(unix_socket="/tmp/x.sock").local_backend)
@@ -579,6 +581,26 @@ class RedactTest(_Each, unittest.TestCase):
 
 
 class CustodyTest(_Each, unittest.TestCase):
+    def test_each_digest_is_held_once(self) -> None:
+        """From your own server or the CLI, the SDK has held the answer to its record before analyze() returns, and the
+        guard does not hold it again. On the Cloud, download_output holds the receipt and events.jsonl and the guard
+        the file it fetched: its one call of its own holds what is left (the input sent, the event) and hashes no
+        output again. Every tampered digest is refused all the same (the tests below)."""
+        real = guard_core.verify_custody_digest
+        for mode, fake in self.each():
+            fake.script("doc-redact", lambda data, options: redaction(b"%PDF-1.7 redacted", RedactTest.AREAS))
+            calls: list[dict[str, Any]] = []
+
+            def counting(document: Any, **held: Any) -> Any:
+                calls.append(held)
+                return real(document, **held)
+
+            with patch.object(guard_core, "verify_custody_digest", counting):
+                result = fake.guard().redact_pdf(PDF)
+            self.assertEqual(result.pdf, b"%PDF-1.7 redacted", mode)
+            self.assertEqual(list(result.custody.checked), ["receipt"] + sorted({"input", "request", "result", "redacted_pdf"} | ({"events_jsonl"} if mode == "cloud" else set())), mode)
+            self.assertEqual([sorted(held) for held in calls], [["event", "input_bytes"]] if mode == "cloud" else [], mode)
+
     def test_an_answer_whose_record_does_not_hold_is_refused(self) -> None:
         tampers = {
             "input": lambda custody: custody.update(input_sha256=sha256_bytes(b"another file")),

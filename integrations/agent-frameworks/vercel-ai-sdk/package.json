@@ -42,10 +42,10 @@
 	"scripts": {
 		"build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\" && tsc -p tsconfig.json",
 		"test": "npm run build && node --test \"test/*.test.mjs\"",
-		"prepublishOnly": "node -e \"const fs = require('fs'); const range = require('./package.json').dependencies.milliframe; const got = JSON.parse(fs.readFileSync('node_modules/milliframe/package.json', 'utf8')).version; if (/^[~^]?0\\.[01]\\./.test(range) || /^0\\.[01]\\./.test(got)) { console.error('milliframe-ai-sdk uses milliframe 0.2.0: set dependencies.milliframe to ^0.2.0 and install the published 0.2.0 before publishing (' + range + ' asked, ' + got + ' installed).'); process.exit(1); }\" && npm test"
+		"prepublishOnly": "node -e \"const fs = require('fs'); const cp = require('child_process'); const range = require('./package.json').peerDependencies.milliframe; const tree = require('../../../typescript/package.json').version; const got = JSON.parse(fs.readFileSync('node_modules/milliframe/package.json', 'utf8')).version; let published = ''; try { published = cp.execSync('npm view milliframe@' + tree + ' version', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {} if (range !== '^' + tree || got !== tree || published !== tree) { console.error('milliframe-ai-sdk goes out with milliframe ' + tree + ', the release of this tree: publish that first, install it here (npm install --no-save milliframe@' + tree + ') and ask for it as peerDependencies.milliframe ^' + tree + ' (' + range + ' asked, ' + got + ' installed, ' + (published || 'none') + ' published).'); process.exit(1); }\" && npm test"
 	},
-	"dependencies": {
-		"milliframe": "^0.1.1"
+	"peerDependencies": {
+		"milliframe": "^0.3.0"
 	},
 	"devDependencies": {
 		"typescript": "^6.0.3"

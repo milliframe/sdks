@@ -64,8 +64,9 @@ integrations-test: integrations-venv ts-build
 		echo "integrations/$$package"; \
 		( cd integrations/$$package && $(OFFLINE) PYTHONPATH=$(INTEGRATIONS_PATH) $(INTEGRATIONS_PYTHON) -W error::ResourceWarning -m unittest discover -s tests ) || exit 1; \
 	done
-	cd $(AI_SDK) && $(NPM) ci --no-audit --no-fund --silent
-	@# The AI SDK package runs against this tree's milliframe, the release it goes out with, in place of the one npm installed.
+	@# milliframe is the AI SDK package's peer: --legacy-peer-deps installs none (its lock holds none), as no unpublished release can be fetched.
+	cd $(AI_SDK) && $(NPM) ci --legacy-peer-deps --no-audit --no-fund --silent
+	@# The AI SDK package runs against this tree's milliframe, the release it goes out with, put in place here.
 	rm -rf $(AI_SDK_CORE) && mkdir -p $(AI_SDK_CORE) && cp -R typescript/package.json typescript/dist $(AI_SDK_CORE)/
 	cd $(AI_SDK) && $(OFFLINE) MILLIFRAME_TEST_PYTHON=$(INTEGRATIONS_PYTHON) $(NPM) test
 

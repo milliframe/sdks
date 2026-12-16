@@ -6,7 +6,7 @@ Both packages ship with **zero core runtime dependencies** and share one interfa
 
 - **Hosted Cloud API** (`https://api.milliframe.com`) — **Zero training on customer uploads** (never trains on your files, free or paid), direct-to-storage presigned uploads, async batch jobs, signed webhooks, and verifiable custody receipts.
 - **Self-hosted `--network=none` containers** — runs on your own servers with zero outbound internet access via `Client.from_local_server(...)` / `MilliframeClient.fromLocalServer(...)`.
-- **Local `Nano` & browser WebAssembly** — pluggable local Python execution (`milliframe[local]` optional extras or local CLI) and zero-upload browser execution (`milliframe/browser` WebAssembly, SHA-256 verified OPFS cache, and Web Worker RPC).
+- **The Milliframe CLI & browser WebAssembly** — local Python execution through the Milliframe CLI (`SubprocessMfBackend`) and zero-upload browser execution (`milliframe/browser` WebAssembly, SHA-256 verified OPFS cache, and Web Worker RPC).
 
 ```text
 python/        Python package (`milliframe` on PyPI, 0.3.0, zero core deps)
@@ -19,8 +19,6 @@ conformance/   `make conformance`: both SDKs held to Milliframe's contracts and 
 
 ```sh
 pip install "milliframe>=0.3.0"
-# Optional local Nano helpers:
-# pip install "milliframe[local]>=0.3.0"
 ```
 
 ```python
@@ -114,6 +112,7 @@ Then `Client.from_local_server(unix_socket="mf-sock/mf.sock")` (Python) or `Mill
 ## Key capabilities
 
 - **Single or stacked models & CalVer pinning:** Pass `model="pii-video"` (or pin a release with `model="pii-video@2026.12"`) or stack the models your plan has open in one pass with `models=[...]`. Choose `output="media"|"json"|"both"` for a Cloud job. A self-hosted server answers with the event, and with the file a pack hands back under `payload=True`. It also takes `mode="enforce"|"shadow"` (the Cloud API has no shadow mode, and the client says so).
+- **Nothing dropped in silence:** an option the runtime would leave unread (a Cloud job's `webhook_url` or `wait` on your own server, a version pin where the server runs the pack it mounts, `output_dir` off the CLI) is refused with `ValidationError` before anything is sent.
 - **Long transfers and retries:** `timeout` (`timeoutMs`) is how long a request may wait for its answer, never the cap of a whole upload or download. An `idempotency_key` covers one request: with a local file every run uploads anew, so to make a retry safe upload once (`upload_file` / `uploadBytes`) and submit its `source_uri` with the key.
 - **Typed error hierarchy:** Dedicated subclasses (`AuthenticationError`, `PaymentRequiredError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `ValidationError`, `RateLimitError`, `ServiceUnavailableError`, `ApiError`, `JobTimeoutError`, `LocalRuntimeError`, `VerificationError`) all inheriting from `MilliframeError`. While the hosted API is not open, every call answers `ServiceUnavailableError` with `code` `not_open` at once, as `status()` says.
 - **Chain-of-custody & webhook verification:** Pure-stdlib Python and WebCrypto TypeScript helpers validate canonical SHA-256 custody digests (`verify_custody_digest` / `verifyCustodyDigest`) and `X-Milliframe-Signature` HMAC webhooks (`verify_webhook_signature` / `verifyWebhookSignature`). A receipt's signature takes the signer's public key and is checked by the runtime, not here.
