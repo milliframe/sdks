@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Hold both SDKs to Milliframe's contracts, read where they are mounted and never copied here.
 
-    MILLIFRAME_META_DIR=/path/to/meta MILLIFRAME_MODELS_DIR=/path/to/models python3 conformance/run.py
+    MILLIFRAME_META_DIR=/path/to/meta python3 conformance/run.py
 
 The contracts, fixtures and signing vectors stay outside this public repository: this script reads the scoped
-manifests that list them (``<meta>/contracts/contract-manifests/sdks.json`` and
-``<models>/generated/pack-contract-manifests/sdks.json``, both ``mode: conformance_only``), checks every listed file
-against its SHA-256, and runs every fixture and vector through the Python SDK in this process and the TypeScript SDK
-(``typescript/dist``, built beforehand) in a Node.js subprocess. It writes nothing.
+manifest that lists them (``<meta>/contracts/contract-manifests/sdks.json``, ``mode: conformance_only``: universal
+files below ``<meta>/contracts/``, and in its ``packs`` part the packs' files below ``<meta>/``), checks every listed
+file against its SHA-256, and runs every fixture and vector through the Python SDK in this process and the TypeScript
+SDK (``typescript/dist``, built beforehand) in a Node.js subprocess. It writes nothing.
 
 Each item gets one expectation, and the two SDKs must reach the same outcome on it:
 
@@ -137,27 +137,25 @@ REFUSED_ROW = re.compile(
 def usage(message: str) -> None:
     print(f"conformance: {message}", file=sys.stderr)
     print(
-        "  Mount the private checkouts and name them, for example:\n"
-        "    MILLIFRAME_META_DIR=/path/to/meta MILLIFRAME_MODELS_DIR=/path/to/models make conformance\n"
-        "  Nothing of theirs is copied here; `make audit` needs neither.",
+        "  Mount the private meta checkout and name it, for example:\n"
+        "    MILLIFRAME_META_DIR=/path/to/meta make conformance\n"
+        "  Nothing of it is copied here; `make audit` does not need it.",
         file=sys.stderr,
     )
     raise SystemExit(2)
 
 
-def mounted() -> tuple[Path, Path]:
-    named = {name: os.environ.get(name, "").strip() for name in ("MILLIFRAME_META_DIR", "MILLIFRAME_MODELS_DIR")}
-    missing = [name for name, value in named.items() if not value]
-    if missing:
-        usage(f"{' and '.join(missing)} not set: the contracts are not mounted")
-    meta, models = (Path(named[name]).expanduser().resolve() for name in named)
-    for path in (meta / "contracts" / "contract-manifests" / "sdks.json", models / "generated" / "pack-contract-manifests" / "sdks.json"):
-        if not path.is_file():
-            usage(f"{path} is not there: is the checkout mounted at that path?")
-    for path in (meta, models):
-        if path == ROOT or ROOT in path.parents:
-            usage(f"{path} is inside this repository: the contracts are read where they live, never from here")
-    return meta, models
+def mounted() -> Path:
+    named = os.environ.get("MILLIFRAME_META_DIR", "").strip()
+    if not named:
+        usage("MILLIFRAME_META_DIR not set: the contracts are not mounted")
+    meta = Path(named).expanduser().resolve()
+    manifest = meta / "contracts" / "contract-manifests" / "sdks.json"
+    if not manifest.is_file():
+        usage(f"{manifest} is not there: is the checkout mounted at that path?")
+    if meta == ROOT or ROOT in meta.parents:
+        usage(f"{meta} is inside this repository: the contracts are read where they live, never from here")
+    return meta
 
 
 def digest_of(path: Path) -> str:
@@ -183,23 +181,23 @@ def classify(rule: str) -> tuple[str, Any]:
     return "unclassified", None
 
 
-def build_plan(meta: Path, models: Path) -> Plan:
+def build_plan(meta: Path) -> Plan:
     plan = Plan()
     contracts = meta / "contracts"
-    meta_manifest_path = contracts / "contract-manifests" / "sdks.json"
-    pack_manifest_path = models / "generated" / "pack-contract-manifests" / "sdks.json"
-    meta_manifest = json.loads(meta_manifest_path.read_text(encoding="utf-8"))
-    pack_manifest = json.loads(pack_manifest_path.read_text(encoding="utf-8"))
-    for label, manifest in (("meta", meta_manifest), ("models", pack_manifest)):
-        if manifest.get("mode") != "conformance_only" or manifest.get("repo") != "sdks":
-            plan.failures.append(f"{label} manifest is not the sdks conformance_only manifest")
+    manifest = json.loads((contracts / "contract-manifests" / "sdks.json").read_text(encoding="utf-8"))
+    if manifest.get("mode") != "conformance_only" or manifest.get("repo") != "sdks":
+        plan.failures.append("meta's manifest is not the sdks conformance_only manifest")
+    packs = manifest.get("packs")
+    if not isinstance(packs, dict):
+        plan.failures.append("meta's manifest has no packs part")
+        packs = {}
 
-    # Every file a manifest lists is the one it names, byte for byte.
+    # Every file the manifest lists is the one it names, byte for byte.
     listed: list[tuple[str, Path, str]] = []
-    for entry in meta_manifest.get("consumes", []) + meta_manifest.get("produces", []) + meta_manifest.get("fixtures", []):
+    for entry in manifest.get("consumes", []) + manifest.get("produces", []) + manifest.get("fixtures", []):
         listed.append((f"meta:{entry['file']}", contracts / entry["file"], entry["sha256"]))
-    for entry in pack_manifest.get("consumes", []) + pack_manifest.get("produces", []) + pack_manifest.get("fixtures", []):
-        listed.append((f"models:{entry['file']}", models / entry["file"], entry["sha256"]))
+    for entry in packs.get("consumes", []) + packs.get("produces", []) + packs.get("fixtures", []):
+        listed.append((f"packs:{entry['file']}", meta / entry["file"], entry["sha256"]))
     checked = set()
     for item_id, path, expected in listed:
         if item_id in checked:
@@ -220,7 +218,7 @@ def build_plan(meta: Path, models: Path) -> Plan:
             if row:
                 rules[row.group(1)] = row.group(3)
 
-    for entry in meta_manifest.get("fixtures", []):
+    for entry in manifest.get("fixtures", []):
         path = contracts / entry["file"]
         contract = entry["contract"]
         item_id = f"meta:{entry['file']}"
@@ -256,10 +254,10 @@ def build_plan(meta: Path, models: Path) -> Plan:
         else:
             plan.add(item_id, "contract", OUT_OF_SCOPE, why=f"{contract}: no part of the SDK reads it")
 
-    for entry in pack_manifest.get("fixtures", []):
-        path = models / entry["file"]
+    for entry in packs.get("fixtures", []):
+        path = meta / entry["file"]
         envelope = entry.get("envelope")
-        item_id = f"models:{entry['file']}"
+        item_id = f"packs:{entry['file']}"
         if envelope in VERIFIED:
             if entry["expect"] == "accepted":
                 plan.add(item_id, VERIFIED[envelope], ACCEPT, path=str(path))
@@ -306,7 +304,7 @@ def build_plan(meta: Path, models: Path) -> Plan:
             plan.add(f"vectors:{family}/{vector.get('name')}", "vector", OUT_OF_SCOPE, why="no part of the SDK reads it")
     # Every fixture and every vector is one item, and none is dropped on the way.
     listed_vectors = sum(len(value) for value in vectors.values() if isinstance(value, list))
-    plan.sources = (len(meta_manifest.get("fixtures", [])), len(pack_manifest.get("fixtures", [])), listed_vectors)  # type: ignore[attr-defined]
+    plan.sources = (len(manifest.get("fixtures", [])), len(packs.get("fixtures", [])), listed_vectors)  # type: ignore[attr-defined]
     if len(plan.items) != sum(plan.sources):  # type: ignore[attr-defined]
         plan.failures.append(f"{len(plan.items)} items planned for {sum(plan.sources)} fixtures and vectors listed")  # type: ignore[attr-defined]
     return plan
@@ -531,8 +529,8 @@ def judge(item: dict[str, Any], seen: dict[str, Any]) -> str | None:
 
 
 def main() -> int:
-    meta, models = mounted()
-    plan = build_plan(meta, models)
+    meta = mounted()
+    plan = build_plan(meta)
     unclassified = [item for item in plan.items if item["expect"] == "unclassified"]
     for item in unclassified:
         plan.failures.append(f"{item['id']}: no rule here says who refuses {item.get('rule')!r}: decide, then classify it")
@@ -559,9 +557,8 @@ def main() -> int:
             said = "refused" if not python_seen["accepted"] else "admitted"
             print(f"  held elsewhere: {item['id']}: {item.get('whose')}; the SDKs {said} it {python_seen['codes'] or ''}".rstrip())
 
-    meta_manifest = meta / "contracts" / "contract-manifests" / "sdks.json"
-    pack_manifest = models / "generated" / "pack-contract-manifests" / "sdks.json"
-    print(f"manifests: {meta_manifest.name} {digest_of(meta_manifest)} (meta), {pack_manifest.name} {digest_of(pack_manifest)} (models)")
+    manifest = meta / "contracts" / "contract-manifests" / "sdks.json"
+    print(f"manifest: {manifest.name} {digest_of(manifest)} (meta)")
     print(f"files held to their manifest SHA-256: {plan.integrity_checked}")  # type: ignore[attr-defined]
     meta_fixtures, pack_fixtures, vector_count = getattr(plan, "sources", (0, 0, 0))
     print(f"items: {meta_fixtures} universal fixtures + {pack_fixtures} pack fixtures + {vector_count} signing vectors = {len(plan.items)}")

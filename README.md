@@ -149,7 +149,7 @@ Every gate runs from the repository root, with no other checkout beside it: the 
 make audit
 ```
 
-`make conformance` holds both SDKs to Milliframe's own contracts, fixtures and signing vectors, read from where those are mounted (`MILLIFRAME_META_DIR`, `MILLIFRAME_MODELS_DIR`) and never copied here. Each accepted document must verify in both languages, each refused one must be refused for the reason the contract names, and the two SDKs must agree on every item. Without the mounts it stops and says so.
+`make conformance` holds both SDKs to Milliframe's own contracts, fixtures and signing vectors, read from where those are mounted (`MILLIFRAME_META_DIR`) and never copied here. Each accepted document must verify in both languages, each refused one must be refused for the reason the contract names, and the two SDKs must agree on every item. Without the mount it stops and says so.
 
 Or test each package directly:
 

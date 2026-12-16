@@ -176,7 +176,7 @@ secrets:
 	"$$bin" dir --config .gitleaks.toml --ignore-gitleaks-allow --max-archive-depth $(GITLEAKS_ARCHIVE_DEPTH) "$$tmp/files" --redact --no-banner --exit-code 1; \
 	echo "secrets ok: gitleaks $(GITLEAKS_VERSION) found no leak in $$history or in the committable work tree"
 
-# Both SDKs against the contracts where they are mounted (MILLIFRAME_META_DIR, MILLIFRAME_MODELS_DIR): read there,
-# never copied here. Without them it stops and says how to mount them; `make audit` needs neither.
+# Both SDKs against the contracts where they are mounted (MILLIFRAME_META_DIR): read there, never copied here.
+# Without the mount it stops and says how to mount it; `make audit` does not need it.
 conformance: ts-build
 	$(PYTHON) conformance/run.py
