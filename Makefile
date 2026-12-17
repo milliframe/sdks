@@ -37,7 +37,7 @@ audit: python-test ts-test integrations-test license-check public-check readme-c
 check: audit
 
 python-test:
-	cd python && PYTHONPATH=src $(PYTHON) -m unittest discover -s tests
+	cd python && PYTHONPATH=src $(PYTHON) -W error::ResourceWarning -m unittest discover -s tests
 
 ts-deps: typescript/node_modules/.installed
 

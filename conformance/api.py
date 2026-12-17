@@ -146,6 +146,7 @@ NO_API_REQUEST: dict[tuple[str, str | None], str] = {
     ("from_local_server", "fromLocalServer"): "makes a client of a self-hosted server",
     ("from_env", "fromEnv"): "makes a client of the one place the environment names",
     ("local_backend", None): "the backend a local_nano client runs files through",
+    ("close", None): "ends the CLI processes a local_nano client keeps running between calls",
     ("audit_pdf", "auditPdf"): CHECK,
     ("audit_office", "auditOffice"): CHECK,
     ("redact_pdf", "redactPdf"): CHECK,

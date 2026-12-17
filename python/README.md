@@ -115,14 +115,15 @@ With `--listen 127.0.0.1:8080` in place of `--unix`, use `Client.from_local_serv
 from milliframe import Client, SubprocessMfBackend
 
 # Pro packs also require license_path="licence.jwt" or MF_LICENSE_PATH
-cli_client = Client(
+with Client(
     runtime="local_nano",
     local_backend=SubprocessMfBackend(packs=["doc-forensics-2026.12.0.mfpack"]),
-)
-event = cli_client.analyze(file="invoice.pdf", model="doc-forensics")
+) as cli_client:  # leaving the block ends the CLI kept running between calls
+    for invoice in ("invoice.pdf", "receipt.pdf"):
+        event = cli_client.analyze(file=invoice, model="doc-forensics")
 ```
 
-`SubprocessMfBackend` runs `mf analyze` once a call and gives it the file and your `model_options` on its standard input, never on its command line: any user of the machine can read a command line (`ps`), and doc-redact's options name what a document is redacted of. With `output_dir`, the CLI writes what `output` asks for and its receipt binds that: `"both"` (the default) writes the file a pack hands on, and `"json"` writes none. It runs the pack files it is given (every one of them where a call names no `model`) and names each session after the file, so a version pin (`model@version`) or a `session_id` is refused rather than dropped. To stand in for the CLI (in tests, say), subclass `LocalNanoBackend` and pass it as `local_backend`.
+`SubprocessMfBackend` keeps `mf analyze --files-from -` running between calls: the CLI checks its packs once, as it starts, and then answers one call after another, so a call costs its own run and not a start. Calls at the same time each get a CLI of their own, and up to `keep_warm` (4) wait between calls. A CLI that fails or times out is ended and the next call starts another, as it does when the CLI, its packs, its licence or receipt key, the environment or the current folder change, or the licence ends. `Client.close()`, leaving a `with` block, or Python's exit ends them; `persistent=False` starts the CLI for every call. Each call's file and `model_options` reach the CLI on its standard input, never on its command line: any user of the machine can read a command line (`ps`), and doc-redact's options name what a document is redacted of. With `output_dir`, the CLI writes what `output` asks for and its receipt binds that: `"both"` (the default) writes the file a pack hands on, and `"json"` writes none. It runs the pack files it is given (every one of them where a call names no `model`) and names each session after the file, so a version pin (`model@version`) or a `session_id` is refused rather than dropped. To stand in for the CLI (in tests, say), subclass `LocalNanoBackend` and pass it as `local_backend`.
 
 ### Offline custody digest & webhook verification
 
@@ -154,6 +155,7 @@ def is_from_milliframe(raw_body: bytes, headers: dict) -> bool:
 - `PaymentRequiredError` says how far short a job is: `unit`, `needed`, `plan_left`, `packs_left` and `resets_on`.
 - A Sandbox month that is used up (429 `sandbox_quota_exceeded`) is not asked again, `health()` on the Cloud API raises `ValidationError` before sending (the Cloud API has no `/health`, and `status()` says whether it is open), and a version pin's patch has one to four digits, as the API takes it.
 - `analyze()` raises `ValidationError` for an option the runtime would leave unread, where it dropped it before: a Cloud job's own options (`webhook_url`, `max_duration_sec`, `sandbox=True`, `wait=True`, `preset`, ...) on a self-hosted server or the CLI, `output_dir` off the CLI, a version pin on a self-hosted server, and an `output` other than what the answer binds. `poll_interval` and `wait_timeout` need `wait=True`; `output`, `poll_interval` and `wait_timeout` default to `None`, the runtime's own.
+- `SubprocessMfBackend` keeps the CLI running between calls (`persistent=True`, `keep_warm=4`) instead of starting it for each one, and `Client.close()` (also called on leaving a `with` block) ends what it keeps.
 - `OnnxNanoBackend` and the `milliframe[local]` extra are gone: they installed onnxruntime, numpy and Pillow and ran nothing. `SubprocessMfBackend` (the Milliframe CLI) is the local runtime. A local client given no `local_backend` says so (`status()` is `unavailable`) instead of making one up, and `local_backend` on another runtime is refused.
 
 ## Error handling

@@ -241,7 +241,8 @@ def _form_data(seed: str, parts: Sequence[tuple[str, str | None, str, bytes]]) -
 class Seen:
     """One request the fake was sent. ``authorization`` is whether one came, never its value. A run of the CLI is
     ``method`` ``CLI`` and ``path`` ``analyze``: ``argv`` is its command line, ``query`` its options by name (each
-    value joined by commas), ``stdin`` what it read on standard input and ``body`` the file it ran on."""
+    value joined by commas), ``stdin`` the line of standard input that named the file (or all of it, where the command
+    line named the files) and ``body`` the file it ran on."""
 
     method: str
     path: str
@@ -258,7 +259,12 @@ class _UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
     daemon_threads = True
 
 
-_RELAY = '''"""The Milliframe CLI as a test stands in for it: hand the command line and standard input to the fake."""
+_RELAY = '''"""The Milliframe CLI as a test stands in for it: its command line and standard input handed to the fake.
+
+As ``mf analyze --files-from -`` does, it holds its command line first and then answers each line of standard input
+as it comes, the event written before the next line is read, so that one run of it serves call after call; a refusal
+ends it with the fake's words. A command line that names its files reads standard input whole, once.
+"""
 import base64
 import http.client
 import json
@@ -275,17 +281,32 @@ class Connection(http.client.HTTPConnection):
         self.sock.connect(SOCKET)
 
 
-def main():
-    stdin = sys.stdin.buffer.read()
-    body = json.dumps({{"argv": sys.argv[1:], "stdin": base64.b64encode(stdin).decode("ascii")}}).encode("utf-8")
+def run(argv, stdin):
     connection = Connection("localhost")
-    connection.request("POST", "/_cli", body=body, headers={{"content-type": "application/json"}})
-    answer = json.loads(connection.getresponse().read())
+    try:
+        body = json.dumps({{"argv": argv, "stdin": base64.b64encode(stdin).decode("ascii")}}).encode("utf-8")
+        connection.request("POST", "/_cli", body=body, headers={{"content-type": "application/json"}})
+        answer = json.loads(connection.getresponse().read())
+    finally:
+        connection.close()
     sys.stdout.buffer.write(base64.b64decode(answer["stdout"]))
-    sys.stderr.buffer.write(base64.b64decode(answer["stderr"]))
     sys.stdout.flush()
+    sys.stderr.buffer.write(base64.b64decode(answer["stderr"]))
     sys.stderr.flush()
     return int(answer["exit"])
+
+
+def main():
+    argv = sys.argv[1:]
+    if not any(argv[index : index + 2] == ["--files-from", "-"] for index in range(len(argv))):
+        return run(argv, sys.stdin.buffer.read())
+    status = run(argv, b"")
+    while status == 0:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            break
+        status = run(argv, line)
+    return status
 
 
 if __name__ == "__main__":
@@ -360,6 +381,8 @@ class FakeMilliframe:
         self.license_path: Path | None = None
         self._server: Any = None
         self._thread: threading.Thread | None = None
+        #: The clients :meth:`client` made: :meth:`stop` closes them, so that no stand-in ``mf`` outlives the fake.
+        self._clients: list[Client] = []
 
     # --- scripting -------------------------------------------------------------------------------------------
 
@@ -418,6 +441,9 @@ class FakeMilliframe:
         self.mf_bin = str(program)
 
     def stop(self) -> None:
+        for client in self._clients:
+            client.close()
+        self._clients.clear()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -443,7 +469,9 @@ class FakeMilliframe:
             return Client(api_key=self.api_key, base_url=self.base_url, max_retries=0, **options)
         if self.mode == "local_cli":
             backend = SubprocessMfBackend(packs=self.packs, mf_bin=str(self.mf_bin), license_path=self.license_path, timeout=60)
-            return Client(runtime="local_nano", local_backend=backend, **options)
+            client = Client(runtime="local_nano", local_backend=backend, **options)
+            self._clients.append(client)
+            return client
         if self.unix_socket:
             return Client.from_local_server(unix_socket=self.unix_socket, max_retries=0, **options)
         return Client.from_local_server(self.base_url, max_retries=0, **options)

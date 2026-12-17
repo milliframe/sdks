@@ -6,7 +6,7 @@ Both packages ship with **zero core runtime dependencies** and share one interfa
 
 - **Hosted Cloud API** (`https://api.milliframe.com`) — **Zero training on customer uploads** (never trains on your files, free or paid), direct-to-storage presigned uploads, async batch jobs, signed webhooks, and verifiable custody receipts.
 - **Self-hosted `--network=none` containers** — runs on your own servers with zero outbound internet access via `Client.from_local_server(...)` / `MilliframeClient.fromLocalServer(...)`.
-- **The Milliframe CLI & browser WebAssembly** — local Python execution through the Milliframe CLI (`SubprocessMfBackend`) and zero-upload browser execution (`milliframe/browser`: PDF redaction, agent-payload sanitizing and model-file checks in the page or a Web Worker, every answer held to its custody record, and a SHA-256 verified OPFS cache).
+- **The Milliframe CLI & browser WebAssembly** — local Python execution through the Milliframe CLI (`SubprocessMfBackend`, one CLI kept running across calls) and zero-upload browser execution (`milliframe/browser`: PDF redaction, agent-payload sanitizing and model-file checks in the page or a Web Worker, every answer held to its custody record, and a SHA-256 verified OPFS cache).
 
 ```text
 python/        Python package (`milliframe` on PyPI, 0.3.0, zero core deps)

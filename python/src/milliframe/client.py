@@ -487,11 +487,20 @@ class Client:
         Milliframe CLI), or ``None``: on the Cloud API, on a self-hosted server, and on a local client given none."""
         return self._local_backend
 
+    def close(self) -> None:
+        """End what the client keeps running between calls: the CLI processes its local backend keeps waiting
+        (:meth:`SubprocessMfBackend.close`). Leaving a ``with`` block calls it. The client stays usable: a later call
+        starts the CLI again. Nothing else is held open between calls."""
+        backend = self._local_backend
+        closing = getattr(backend, "close", None)
+        if callable(closing):
+            closing()
+
     def __enter__(self) -> Client:
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        return None
+        self.close()
 
     def _require_api_key(self) -> str:
         if not self._api_key:

@@ -26,25 +26,51 @@ from milliframe import (
 
 #: The body of a stand-in ``mf``. It reads its arguments and standard input as ``mf analyze`` does: ``--name value`` or
 #: ``--name=value``, a file's name for every other argument and none beside ``--files-from -``; one file a line of
-#: standard input, trimmed of white space as Unicode counts it; a line that opens with a brace a JSON object of ``file``
-#: and ``model_options``, read as strictly as the CLI reads JSON (no NaN or infinity, an integer of at most 20
-#: characters within 2^63 - 1 either way, no lone surrogate, no repeated key, at most 64 levels). It writes down all it
-#: was given (its command line, its environment, the bytes on its standard input) and then does what ``BEHAVIOUR``
-#: says: ``event`` prints ``EVENT``; ``repeat`` and ``repeat-quoted`` refuse as a CLI from before a line could carry
-#: options does, the whole line taken for a file's name; ``dash`` refuses as a CLI from before ``--files-from -`` does,
-#: looking for a file named ``-``; ``refuse-unread`` refuses before it reads its standard input.
+#: standard input, each answered as it comes (the event printed and flushed before the next line is read), trimmed of
+#: white space as Unicode counts it; a line that opens with a brace a JSON object of ``file`` and ``model_options``,
+#: read as strictly as the CLI reads JSON (no NaN or infinity, an integer of at most 20 characters within 2^63 - 1
+#: either way, no lone surrogate, no repeated key, at most 64 levels). It writes down all it was given in ``RECORD``
+#: (its command line, its environment, its process ID, the bytes on its standard input so far, the files asked so far)
+#: and each run in ``RECORD.log``, and then does what ``BEHAVIOUR`` says: ``event`` prints ``EVENT`` (``any-mode`` too,
+#: and runs ``--mode shadow`` as well; so does ``linger``, which, at the end of its input, ends a moment later and
+#: leaves ``RECORD.done.<pid>``), its session named after the file's bytes where it can read them; ``repeat`` and
+#: ``repeat-quoted`` refuse as a CLI from before a line could carry options does, the whole line taken for a file's
+#: name; ``dash`` refuses as a CLI from before ``--files-from -`` does, looking for a file named ``-``;
+#: ``refuse-unread`` refuses before it reads its standard input. Options that hold ``then`` (under any pack) end one
+#: run otherwise: ``crash`` ends the CLI before it answers, ``stall`` never answers, ``pause`` answers after a moment,
+#: ``exit`` answers and ends the CLI, ``leave`` answers and ends it a moment later without reading another line,
+#: ``twice`` answers twice, ``meetN`` answers once N runs wait at the same time (each
+#: in a CLI of its own), and ``payload`` writes the file's bytes, reversed, into ``--out-dir`` as a pack's payload.
 _STAND_IN_BODY = r'''
-import json, math, os, sys
+import hashlib, json, math, os, sys, time
 
 WHITE = "".join(map(chr, [*range(0x09, 0x0E), 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000]))
+STATE = {"argv": sys.argv, "environ": dict(os.environ), "pid": os.getpid()}
 
 def refuse(problem, code=2):
     sys.stderr.write("mf: " + problem + "\n")
     sys.exit(code)
 
 def note(**more):
-    with open(RECORD, "w", encoding="utf-8") as out:
-        json.dump({"argv": sys.argv, "environ": dict(os.environ), **more}, out)
+    STATE.update(more)
+    written = RECORD + "." + str(os.getpid())
+    with open(written, "w", encoding="utf-8") as out:
+        json.dump(STATE, out)
+    os.replace(written, RECORD)
+
+def log(**run):
+    handle = os.open(RECORD + ".log", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(handle, (json.dumps({"pid": os.getpid(), "argv": sys.argv, **run}) + "\n").encode("utf-8"))
+    finally:
+        os.close(handle)
+
+def meet(count):
+    folder = RECORD + ".meet"
+    os.makedirs(folder, exist_ok=True)
+    open(os.path.join(folder, str(os.getpid())), "w").close()
+    while len(os.listdir(folder)) < count:
+        time.sleep(0.01)
 
 def integer(text):
     if len(text) > 20 or abs(int(text)) >= 1 << 63:
@@ -80,6 +106,44 @@ def strict(text):
         refuse("a lone surrogate escape has no character", 1)
     return value
 
+def run(file, options):
+    then = next((own["then"] for own in (options or {}).values() if isinstance(own, dict) and "then" in own), None)
+    event = dict(EVENT, mode=(values.get("mode") or ["enforce"])[-1])
+    try:
+        with open(file, "rb") as source:
+            data = source.read()
+        event["session_id"] = "ses_" + hashlib.sha256(data).hexdigest()[:24]
+    except OSError:
+        data = None
+    log(file=file, model_options=options, then=then, session_id=event.get("session_id"))
+    if then == "crash":
+        sys.stderr.write("mf: the run broke off\n")
+        sys.stderr.flush()
+        os._exit(70)
+    if then == "stall":
+        time.sleep(3600)
+    if then == "pause":
+        time.sleep(0.3)
+    if isinstance(then, str) and then.startswith("meet"):
+        meet(int(then[4:]))
+    if then == "payload" and data is not None and values.get("out-dir") and values.get("output", ["both"])[-1] != "json":
+        stem = "".join(c if c.isascii() and (c.isalnum() or c in "-._") else "_" for c in os.path.basename(file))
+        with open(os.path.join(values["out-dir"][-1], stem + ".handed.txt"), "wb") as out:
+            out.write(data[::-1])
+    for _ in range(2 if then == "twice" else 1):
+        sys.stdout.write(json.dumps(event) + "\n")
+        sys.stdout.flush()
+    if then == "exit":
+        os._exit(0)
+    if then == "leave":
+        time.sleep(1.0)
+        os._exit(0)
+
+def finish():
+    if BEHAVIOUR == "linger":
+        time.sleep(0.2)
+        open(RECORD + ".done." + str(os.getpid()), "w").close()
+
 if BEHAVIOUR == "refuse-unread":
     note()
     refuse("the licence has expired")
@@ -111,27 +175,32 @@ if streamed and BEHAVIOUR == "dash":
     refuse("-: No such file or directory (os error 2)", 1)
 if streamed and names:
     refuse("--files-from - takes every file name from standard input")
-raw = sys.stdin.buffer.read() if streamed else b""
-lines = [line.removesuffix("\r").strip(WHITE) for line in raw.decode("utf-8").split("\n")] if streamed else names
-lines = [line for line in lines if line]
-asked = []
-for line in lines:
+seen, asked = "", []
+note(stdin=seen, values=values, asked=asked)
+lines = iter(sys.stdin.buffer.readline, b"") if streamed else (name.encode("utf-8") + b"\n" for name in names)
+for raw in lines:
+    if streamed:
+        seen += raw.decode("latin-1")
+    line = raw.decode("utf-8").removesuffix("\n").removesuffix("\r").strip(WHITE)
+    if not line:
+        continue
     if BEHAVIOUR == "repeat":
         refuse(line + ": No such file or directory (os error 2)", 1)
     if BEHAVIOUR == "repeat-quoted":
         refuse("cannot read " + json.dumps(line), 1)
-    if not line.startswith("{"):
-        asked.append({"file": line, "model_options": None})
-        continue
-    own = strict(line)
-    if not isinstance(own, dict) or not isinstance(own.get("file"), str) or set(own) - {"file", "model_options"}:
-        refuse("a JSON line of --files-from has \"file\" and \"model_options\"")
-    asked.append({"file": own["file"], "model_options": own.get("model_options")})
-note(stdin=raw.decode("latin-1"), values=values, asked=asked)
-if values.get("mode") == ["shadow"]:
-    refuse("refused in test", 1)
-for _ in asked:
-    print(json.dumps(EVENT))
+    if line.startswith("{"):
+        own = strict(line)
+        if not isinstance(own, dict) or not isinstance(own.get("file"), str) or set(own) - {"file", "model_options"}:
+            refuse("a JSON line of --files-from has \"file\" and \"model_options\"")
+        file, options = own["file"], own.get("model_options")
+    else:
+        file, options = line, None
+    asked.append({"file": file, "model_options": options})
+    note(stdin=seen, values=values, asked=asked)
+    if values.get("mode") == ["shadow"] and BEHAVIOUR not in ("any-mode", "linger"):
+        refuse("refused in test", 1)
+    run(file, options)
+finish()
 '''
 
 
@@ -150,8 +219,17 @@ def _stand_in(folder: Path, behaviour: str = "event", event: dict[str, Any] | No
 
 
 def _seen(record: Path) -> dict[str, Any]:
+    """What the stand-in started last was given, the lines it read so far among it."""
     seen: dict[str, Any] = json.loads(record.read_text(encoding="utf-8"))
     return seen
+
+
+def _runs(record: Path) -> list[dict[str, Any]]:
+    """Every run of every stand-in written down beside ``record``, in order: its process ID, command line and file."""
+    log = Path(f"{record}.log")
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
 
 def _fake_local_event(model_id: str = "pii-video") -> dict[str, Any]:
@@ -412,6 +490,7 @@ class OptionsOnStandardInputTest(unittest.TestCase):
         # Each would reach the CLI as another name on a bare line: trimmed, read as an object, split in two.
         names = [" space at both ends.pdf ", '{"file": "other.pdf"}', "two\nlines.pdf", "tab\tinside.pdf", "--pack", "-"]
         backend, _, record = self._backend()
+        self.addCleanup(backend.close)
         for name in names:
             for options in (None, self.options):
                 with self.subTest(name=name, options=options is not None):
@@ -426,12 +505,15 @@ class OptionsOnStandardInputTest(unittest.TestCase):
                         output_dir=None,
                         session_id=None,
                     )
+                    # One CLI kept running reads one line a call: the last it read is this call's, whatever it held.
                     seen = _seen(record)
-                    self.assertEqual(seen["asked"], [{"file": name, "model_options": options}])
+                    self.assertEqual(seen["asked"][-1], {"file": name, "model_options": options})
                     self.assertEqual(
                         seen["argv"][1:],
                         ["analyze", "--pack", str(self.pack), "--models", "doc-redact", "--mode", "enforce", "--files-from", "-"],
                     )
+        self.assertEqual(len(_seen(record)["asked"]), 2 * len(names))
+        self.assertEqual(len({run["pid"] for run in _runs(record)}), 1)
 
     def test_a_cli_that_repeats_its_line_never_has_it_repeated(self) -> None:
         # A CLI from before a line could carry options takes the line for a file's name, and names it when it refuses.
