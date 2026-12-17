@@ -291,6 +291,8 @@ class ToolCallTest(unittest.TestCase):
                 self.assertNotIn("Jordan", log)
 
     def test_redact_pdf_says_when_the_file_did_not_come_back(self) -> None:
+        # A Cloud job from before files were handed on and a server from before parts are refused alike: nothing stands
+        # in for the redacted file, and nothing is written.
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "release.pdf"
             source.write_bytes(PDF)
@@ -300,11 +302,7 @@ class ToolCallTest(unittest.TestCase):
                     fake.script("doc-redact", lambda data, options: redaction(b"%PDF-1.7 redacted", [{"page": 1, "bbox_pt": [1, 2, 3, 4]}]))
                     result = server.call(1, "redact_pdf", {"path": str(source)})
                     self.assertTrue(result["isError"])
-                    words = (
-                        "did not hand back the redacted file, so nothing was written to release.redacted.pdf."
-                        if fake.mode == "cloud"
-                        else "run a newer engine image"
-                    )
+                    words = "states no link to it" if fake.mode == "cloud" else "run a newer engine image"
                     self.assertIn(words, result["content"][0]["text"])
                     self.assertFalse((Path(folder) / "release.redacted.pdf").exists())
 

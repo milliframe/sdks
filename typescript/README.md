@@ -24,6 +24,24 @@ const state = await status();
 console.log(state.status, state.open, state.message);
 ```
 
+### Checks: one call and one answer on every runtime
+
+`auditPdf`, `auditOffice`, `redactPdf`, `sanitizePayload` and `auditWeights` each run one pack over one file and give back an `Analysis`, wherever the client points: the event, and the file the pack hands on (`payload`: the redacted PDF, the sanitized message), held to the event's custody record. On the Cloud API a check is a job. It uploads the file once, submits the job under an idempotency key of its own and waits for it. Then it fetches the job's events and the file it hands on, and holds them to its receipt and to the request you sent (`analysis.job` is the job). Where the account runs as many jobs as it may at once, a check waits for room (`waitTimeoutMs` bounds both waits). A job that ends without an answer throws `JobFailedError`.
+
+```ts
+import { readFile } from 'node:fs/promises';
+import { MilliframeClient } from 'milliframe';
+
+const client = MilliframeClient.fromEnv(); // MILLIFRAME_UNIX_SOCKET, MILLIFRAME_SERVER_URL or MILLIFRAME_API_KEY: exactly one
+const audit = await client.auditPdf(await readFile('invoice.pdf'), { evidenceText: true });
+console.log(audit.event.fused_verdict, audit.event.reason_codes.map((reason) => reason.code));
+const { payload } = await client.redactPdf(await readFile('contract.pdf'), { rules: 'all', terms: ['Jane Roe'] });
+const cleaned = await client.sanitizePayload(await readFile('tool-result.json', 'utf8')); // payload null: passes as it came, or nothing may
+const weights = await client.auditWeights(await readFile('model.pkl'), { filename: 'model.pkl' }); // block: never load it
+```
+
+`readEvents(job)` reads a Cloud job's `events.jsonl` once its receipt holds. A Cloud call names the packs it runs (`model` or `models`); none is chosen for one that names none. A self-hosted server and a browser pack run the packs they mount where a call names none.
+
 ### Hosted Cloud API (presigned upload + batch job)
 
 ```ts
@@ -99,38 +117,45 @@ With `--listen 127.0.0.1:8080` in place of `--unix`, use `MilliframeClient.fromL
 
 ### Browser / Edge WebAssembly (zero media upload)
 
-A browser pack comes with what this block takes: the pack's address and SHA-256, the engine's WebAssembly build (its JavaScript bindings and `.wasm` bytes), and a licence token for your site's domain.
+A pack bundle comes with its JavaScript glue and `.wasm` file, a signed pack (its address and SHA-256) and a licence for your site's domain. `WasmRuntime.init` instantiates glue built for the web from the bytes you pass (once), and names every event's engine by their SHA-256. The PDF never leaves the page:
 
 ```ts
-import { MilliframeClient } from 'milliframe';
-import { OpfsModelCache, WasmRuntime, detectBrowserCapabilities, type WasmCoreBindings } from 'milliframe/browser';
+import { OpfsModelCache, WasmRuntime } from 'milliframe/browser';
+import * as glue from './engine/mf_pdf_redact.js';
 
-export async function checkPdfInBrowser(
-	file: File,
-	pack: { url: string; sha256: string },
-	engine: { bindings: WasmCoreBindings; wasmBytes: Uint8Array },
-	license: string
-) {
-	// Probe WebGPU (fp16), WebAssembly SIMD, WebCodecs, and OPFS support
-	console.log(await detectBrowserCapabilities());
-
-	// Fetch the pack once, verify its SHA-256, and keep it in OPFS
-	const { bytes: packBytes } = await new OpfsModelCache().fetchAndCache('doc-forensics-2026.12.0.mfpack', pack.url, pack.sha256);
-
-	// Mount the verified pack in the client-side WebAssembly runtime
-	const wasm = await WasmRuntime.init(engine.bindings, { wasmBytes: engine.wasmBytes });
-	const mounted = wasm.mount(packBytes, { license });
+export async function redactInPage(file: File, wasmBytes: Uint8Array, pack: { url: string; sha256: string }, license: string) {
+	const { bytes: packBytes } = await new OpfsModelCache().fetchAndCache('doc-redact.mfpack', pack.url, pack.sha256);
+	const mounted = (await WasmRuntime.init(glue, { wasmBytes })).mount(packBytes, { license });
 	try {
-		// The same MilliframeClient call signature, run locally: the file never leaves the page
-		const browserClient = new MilliframeClient({ runtime: 'browser_wasm', localAdapter: mounted });
-		return await browserClient.analyze({ data: new Uint8Array(await file.arrayBuffer()), filename: file.name, model: 'doc-forensics' });
+		const { event, payload } = await mounted.redact(new Uint8Array(await file.arrayBuffer()), { modelOptions: { 'doc-redact': { rules: 'all' } } });
+		return { verdict: event.fused_verdict, pdf: payload?.bytes ?? null };
 	} finally {
-		mounted.dispose();
+		mounted.dispose(); // frees the pack's WebAssembly memory
 	}
 }
 ```
 
-`milliframe/browser` also exports `BrowserRedactorWorker` and `attachRedactorWorkerHost` for typed zero-copy Web Worker RPC ready to host optional caller-supplied browser inference providers without bundling heavy ML runtimes into core `milliframe`.
+`redact()` (doc-redact) and `disarm()` (agent-payload-cdr) hold the event and the file to the event's custody record before they resolve: the event's digests, your input, your request, and the file's SHA-256. Any mismatch throws `VerificationError`. `new MilliframeClient({ runtime: 'browser_wasm', localAdapter: mounted })` runs the same pack through `analyze()`, `payload: true` included, and through the checks above.
+
+agent-payload-cdr's bundle also pins a tool listing (`runtime.toolPin(listingText)`, held to its own set digest) and judges a model file of any size without loading it: `auditWeightFile(file)` reads only the stretches the gate asks for with `File.slice()` (a 7 GB `.safetensors` is judged from its header). It holds the verdict to its own digest and to the file's length. On a `MountedPack` it uses the pack's rulebook and takes `allowedGlobals` and `trustedDomains`; on the `WasmRuntime` it uses the engine's own rules.
+
+To keep the page responsive, run the pack in a Web Worker. The worker hands back what the pack wrote, and the page holds it as it would a pack mounted in the page. Bytes go in copied and come back moved, and a file to judge goes as its handle:
+
+```ts
+// pack-worker.ts
+import * as glue from './engine/mf_pdf_redact.js';
+import { servePackWorker } from 'milliframe/browser';
+servePackWorker(self, { bindings: glue });
+
+// in the page
+import { BrowserPackWorker } from 'milliframe/browser';
+const worker = new BrowserPackWorker(new Worker(new URL('./pack-worker.ts', import.meta.url), { type: 'module' }));
+await worker.init({ wasmBytes });
+await worker.mount(packBytes, { license });
+const { payload } = await worker.redact(pdfBytes); // or: new MilliframeClient({ runtime: 'browser_wasm', localAdapter: worker })
+```
+
+`detectBrowserCapabilities()` says whether WebAssembly and Web Workers run here, beside WebGPU, SIMD, WebCodecs and OPFS.
 
 ### Offline custody digest & webhook verification
 
@@ -154,6 +179,10 @@ It also holds a job's receipt to the job's own request (`check.checkedFiles.requ
 
 ## What 0.3.0 changes
 
+- A Cloud call names its packs: `createJob()` and `analyze()` on the Cloud no longer run `pii-video` when no `model` or `models` is given, and throw `ValidationError` before sending.
+- The checks (`auditPdf`, `auditOffice`, `redactPdf`, `sanitizePayload`, `auditWeights`), `readEvents(job)` and `MilliframeClient.fromEnv()` are new. `JobFailedError` (an `ApiError`, with `jobId` and `retryable`) is what a check, and `waitForJob({ throwOnFailure: true })`, throws for a job that ended without an answer. An `Analysis` may carry its `job`.
+- `milliframe/browser`: `MountedPack.redact()`, `disarm()`, `rulebook()` and `auditWeightFile()`, `WasmRuntime.toolPin()`, `rulebook()` and `auditWeightFile()`, and `payload: true` on `runtime: 'browser_wasm'`. A browser answer is held to the request it was sent, and a mount refuses to run without the `.wasm` file's digest. `BrowserPackWorker` and `servePackWorker` take the place of `BrowserRedactorWorker`, `attachRedactorWorkerHost`, `BROWSER_MODEL_PROFILES` and the frame types, which ran no pack. `detectBrowserCapabilities()` states `webAssembly` and `workers` in place of `recommendedBackend`.
+
 - A Cloud job is counted in minutes of media and scans and is never charged on its own, as the API now has it: `createQuote`, `acceptQuote`, the `Quote`, `QuoteLine`, `Accept` and `CreateQuoteOptions` types, and `accept` on `createJob` / `analyze` are gone. A job runs on what the plan includes each month, then on unit packs, or in the Sandbox.
 - `createJob()`'s answer states what the job reserves while it runs (`job.reserved`, a `Reserved`) beside `funding` (now typed `Funding`), `watermark` and `max_duration_sec`; `quote_id`, `ceiling_usd` and `hold_usd` are gone, and `JobBilling.billed_usd` is `0`.
 - `PaymentRequiredError` says how far short a job is: `unit` (a `Unit`), `needed`, `planLeft`, `packsLeft` and `resetsOn`.
@@ -162,7 +191,7 @@ It also holds a job's receipt to the job's own request (`check.checkedFiles.requ
 
 ## Error handling
 
-Every error extends `MilliframeError`: `ApiError`, `AuthenticationError` (401), `PaymentRequiredError` (402; `code` `allowance_exhausted` when the plan's month and unit packs do not cover a job, `units_exhausted` when the packs of an account with no plan do not; `unit`, `needed`, `planLeft`, `packsLeft` and `resetsOn` say by how much), `PermissionDeniedError` (403), `NotFoundError` (404), `ConflictError` (409), `ValidationError` (400/422), `RateLimitError` (429; `code` `concurrency_limit`, or `sandbox_quota_exceeded`, which is never asked again), `ServiceUnavailableError` (503; `code` `not_open` while the hosted API is not open, thrown at once and never retried), `JobTimeoutError`, `LocalRuntimeError`, and `VerificationError` (an answer that does not hold to its custody record or contradicts itself, thrown by `analyze` in place of a result, and by `downloadOutput(job)` before any request for a receipt that does not hold and after it for bytes the job does not bind; each mismatch is in `problems`, and each kind in `codes`, such as `ok_contradicts_verdict`, `refusal_binds_output`, `input_as_output`, `output_unbound` or `key_family`).
+Every error extends `MilliframeError`: `ApiError`, `AuthenticationError` (401), `PaymentRequiredError` (402; `code` `allowance_exhausted` when the plan's month and unit packs do not cover a job, `units_exhausted` when the packs of an account with no plan do not; `unit`, `needed`, `planLeft`, `packsLeft` and `resetsOn` say by how much), `PermissionDeniedError` (403), `NotFoundError` (404), `ConflictError` (409), `ValidationError` (400/422), `RateLimitError` (429; `code` `concurrency_limit`, or `sandbox_quota_exceeded`, which is never asked again), `ServiceUnavailableError` (503; `code` `not_open` while the hosted API is not open, thrown at once and never retried), `JobFailedError` (a job that ended `failed` or `expired`: `jobId`, `code`, `retryable`), `JobTimeoutError`, `LocalRuntimeError`, and `VerificationError` (an answer that does not hold to its custody record or contradicts itself, thrown by `analyze` in place of a result, and by `downloadOutput(job)` before any request for a receipt that does not hold and after it for bytes the job does not bind; each mismatch is in `problems`, and each kind in `codes`, such as `ok_contradicts_verdict`, `refusal_binds_output`, `input_as_output`, `output_unbound` or `key_family`).
 
 ## Enterprise licensing & custom rules
 

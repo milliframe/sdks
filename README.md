@@ -6,7 +6,7 @@ Both packages ship with **zero core runtime dependencies** and share one interfa
 
 - **Hosted Cloud API** (`https://api.milliframe.com`) — **Zero training on customer uploads** (never trains on your files, free or paid), direct-to-storage presigned uploads, async batch jobs, signed webhooks, and verifiable custody receipts.
 - **Self-hosted `--network=none` containers** — runs on your own servers with zero outbound internet access via `Client.from_local_server(...)` / `MilliframeClient.fromLocalServer(...)`.
-- **The Milliframe CLI & browser WebAssembly** — local Python execution through the Milliframe CLI (`SubprocessMfBackend`) and zero-upload browser execution (`milliframe/browser` WebAssembly, SHA-256 verified OPFS cache, and Web Worker RPC).
+- **The Milliframe CLI & browser WebAssembly** — local Python execution through the Milliframe CLI (`SubprocessMfBackend`) and zero-upload browser execution (`milliframe/browser`: PDF redaction, agent-payload sanitizing and model-file checks in the page or a Web Worker, every answer held to its custody record, and a SHA-256 verified OPFS cache).
 
 ```text
 python/        Python package (`milliframe` on PyPI, 0.3.0, zero core deps)
@@ -49,6 +49,10 @@ event = local.analyze(file="invoice.pdf", model="doc-forensics")
 # 4. Verify custody digests offline (pure stdlib SHA-256)
 check = verify_custody_digest(event, input_file="invoice.pdf")
 assert check.ok
+
+# 5. The checks: one call and one answer, held to its custody record, wherever the environment points
+client = Client.from_env()  # exactly one of MILLIFRAME_UNIX_SOCKET, _SERVER_URL, _CLI, _API_KEY
+redaction = client.redact_pdf("contract.pdf", rules="all")  # .event, .payload.data (the redacted PDF)
 ```
 
 ## JavaScript / TypeScript quickstart (`0.3.0`)
@@ -92,9 +96,12 @@ const event = await local.analyze({
 // 4. Verify custody digests offline (native SubtleCrypto SHA-256)
 const check = await verifyCustodyDigest(event, { inputBytes: new Uint8Array(pdfBytes) });
 console.log(check.ok);
+
+// 5. The checks: one call and one answer, held to its custody record, wherever the environment points
+const { payload } = await MilliframeClient.fromEnv().redactPdf(pdfBytes, { rules: 'all' });
 ```
 
-For zero-upload client-side execution in browsers, import `milliframe/browser` (`WasmRuntime`, `OpfsModelCache`, `BrowserRedactorWorker`, `detectBrowserCapabilities`).
+In a browser, `milliframe/browser` runs a signed pack in the page or in a Web Worker (`BrowserPackWorker`), and the file never leaves it. `redact()` hands back the redacted PDF, `disarm()` the sanitized agent payload, each held to its custody record. `auditWeightFile(file)` judges a multi-gigabyte model file from the stretches of it the gate asks for (`File.slice()`), and `toolPin()` pins an MCP tool listing.
 
 ## Self-hosted server (`--network=none`)
 
@@ -111,7 +118,8 @@ Then `Client.from_local_server(unix_socket="mf-sock/mf.sock")` (Python) or `Mill
 
 ## Key capabilities
 
-- **Single or stacked models & CalVer pinning:** Pass `model="pii-video"` (or pin a release with `model="pii-video@2026.12"`) or stack the models your plan has open in one pass with `models=[...]`. Choose `output="media"|"json"|"both"` for a Cloud job. A self-hosted server answers with the event, and with the file a pack hands back under `payload=True`. It also takes `mode="enforce"|"shadow"` (the Cloud API has no shadow mode, and the client says so).
+- **Single or stacked models & CalVer pinning:** Pass `model="pii-video"` (or pin a release with `model="pii-video@2026.12"`) or stack the models your plan has open in one pass with `models=[...]`. A Cloud call names its packs, and none is chosen for you; a self-hosted server, the CLI and a browser pack run the packs they mount where a call names none.
+- **Checks on every runtime:** `audit_pdf` / `auditPdf`, `audit_office`, `redact_pdf`, `sanitize_payload` and `audit_weights` run one pack over one file and return the same `Analysis` everywhere. On the Cloud they upload once, submit under an idempotency key, wait, and fetch the job's events and file, each held to its receipt and to your request. Choose `output="media"|"json"|"both"` for a Cloud job. A self-hosted server answers with the event, and with the file a pack hands back under `payload=True`. It also takes `mode="enforce"|"shadow"` (the Cloud API has no shadow mode, and the client says so).
 - **Nothing dropped in silence:** an option the runtime would leave unread (a Cloud job's `webhook_url` or `wait` on your own server, a version pin where the server runs the pack it mounts, `output_dir` off the CLI) is refused with `ValidationError` before anything is sent.
 - **Long transfers and retries:** `timeout` (`timeoutMs`) is how long a request may wait for its answer, never the cap of a whole upload or download. An `idempotency_key` covers one request: with a local file every run uploads anew, so to make a retry safe upload once (`upload_file` / `uploadBytes`) and submit its `source_uri` with the key.
 - **Typed error hierarchy:** Dedicated subclasses (`AuthenticationError`, `PaymentRequiredError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `ValidationError`, `RateLimitError`, `ServiceUnavailableError`, `ApiError`, `JobTimeoutError`, `LocalRuntimeError`, `VerificationError`) all inheriting from `MilliframeError`. While the hosted API is not open, every call answers `ServiceUnavailableError` with `code` `not_open` at once, as `status()` says.

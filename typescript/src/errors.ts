@@ -149,6 +149,23 @@ export class LocalRuntimeError extends MilliframeError {
 	}
 }
 
+/**
+ * Thrown when a Cloud job ended without an answer: `failed` (its `error` says why, and whether running it again may
+ * help) or `expired`. `jobId` names the job, `code` is its error's code (or its status where it states none),
+ * `retryable` its error's own word, and `body` the job as it was read. An `ApiError`, as the job's refusal is the API's.
+ */
+export class JobFailedError extends ApiError {
+	readonly jobId: string;
+	readonly retryable: boolean;
+
+	constructor(message: string, options: ApiErrorOptions & { jobId: string; retryable?: boolean }) {
+		super(message, options);
+		this.name = 'JobFailedError';
+		this.jobId = options.jobId;
+		this.retryable = options.retryable ?? false;
+	}
+}
+
 /** Raised when polling a batch job exceeds the caller's timeout. */
 export class JobTimeoutError extends MilliframeError {
 	constructor(message: string, options?: { cause?: unknown }) {

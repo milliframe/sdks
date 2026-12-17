@@ -470,5 +470,6 @@ test('CommonJS entrypoints load cleanly alongside ESM', () => {
 	assert.equal(typeof cjsMain.verifyWebhookSignature, 'function');
 	assert.equal(typeof cjsBrowser.WasmRuntime, 'function');
 	assert.equal(typeof cjsBrowser.OpfsModelCache, 'function');
-	assert.equal(typeof cjsBrowser.BrowserRedactorWorker, 'function');
+	assert.equal(typeof cjsBrowser.BrowserPackWorker, 'function');
+	assert.equal(typeof cjsBrowser.servePackWorker, 'function');
 });

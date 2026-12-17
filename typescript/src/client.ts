@@ -3,6 +3,7 @@
 import {
 	ApiError,
 	AuthenticationError,
+	JobFailedError,
 	JobTimeoutError,
 	LocalRuntimeError,
 	MilliframeError,
@@ -16,7 +17,11 @@ import {
 	type Analysis,
 	type AnalyzeOptions,
 	type AnalyzeResult,
+	type AuditOfficeOptions,
+	type AuditPdfOptions,
+	type AuditWeightsOptions,
 	type BatchJob,
+	type CheckOptions,
 	type ClientOptions,
 	type ClientRuntime,
 	type CreateJobOptions,
@@ -25,9 +30,15 @@ import {
 	type DownloadOutputOptions,
 	type Funding,
 	type LocalAnalyzeAdapter,
+	type InferenceEvent,
 	type MediaKind,
+	type ModelOptionsMap,
+	type OutputMode,
 	type PayloadOption,
+	type RedactPdfOptions,
+	type RedactRegion,
 	type Reserved,
+	type SanitizePayloadOptions,
 	type Status,
 	type StatusOptions,
 	type StatusResult,
@@ -41,10 +52,11 @@ import {
 } from './types.js';
 import { type SentRequest, heldToCustody, verificationError } from './custody.js';
 import { parseJson } from './json.js';
+import { analyzeLocally } from './local.js';
 import { type FormPart, MultipartError, formDataBoundary, readFormData } from './multipart.js';
-import { ProblemCode } from './semantics.js';
+import { ProblemCode, semanticProblems } from './semantics.js';
 import { unixSocketFetch } from './unix.js';
-import { canonicalJson, sha256Bytes, toArrayBuffer, verifyCustody, wireJson, wireOptions } from './verification.js';
+import { canonicalJson, computeParamsSha256, sha256Bytes, toArrayBuffer, verifyCustody, wireJson, wireOptions } from './verification.js';
 import { BASE_URL, LOCAL_SERVER_URL } from './version.js';
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
@@ -77,6 +89,13 @@ const MIME_BY_EXT: Record<string, string> = {
 	'.tif': 'image/tiff',
 	'.tiff': 'image/tiff',
 	'.pdf': 'application/pdf',
+	'.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+	'.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+	'.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+	'.doc': 'application/msword',
+	'.xls': 'application/vnd.ms-excel',
+	'.ppt': 'application/vnd.ms-powerpoint',
+	'.eml': 'message/rfc822',
 	'.json': 'application/json',
 	'.txt': 'text/plain'
 };
@@ -226,6 +245,116 @@ function isTerminalStatus(state: string): boolean {
 	return state === 'completed' || state === 'failed' || state === 'expired';
 }
 
+/** A job that ended without an answer, as the error it is: its error's code and word, or `job_failed` / `expired`. */
+function jobFailed(job: BatchJob): JobFailedError {
+	const code = job.error?.code ?? (job.status === 'failed' ? 'job_failed' : job.status);
+	const message = job.error?.message ?? (job.status === 'expired' ? 'it expired before it gave an answer' : 'it gave no answer');
+	return new JobFailedError(`Job ${job.job_id} ended ${job.status} (${code}): ${message}`, {
+		code,
+		jobId: job.job_id,
+		retryable: job.error?.retryable === true,
+		body: job
+	});
+}
+
+/** A random key for one submission, so that a retry of it cannot run the job twice. */
+function submissionKey(): string {
+	const bytes = new Uint8Array(16);
+	globalThis.crypto.getRandomValues(bytes);
+	return `milliframe-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/** The events of a job's `events.jsonl`, each read with every number literal kept, so that its digests can be taken again. */
+function eventLines(bytes: Uint8Array, jobId: string): Record<string, unknown>[] {
+	let text: string;
+	try {
+		text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+	} catch (cause) {
+		throw new MilliframeError(`Job ${jobId}'s events.jsonl is not UTF-8.`, { cause });
+	}
+	return text
+		.split('\n')
+		.filter((line) => line.trim().length > 0)
+		.map((line, index) => {
+			let event: unknown;
+			try {
+				event = parseJson(line);
+			} catch (cause) {
+				throw new MilliframeError(`Line ${index + 1} of job ${jobId}'s events.jsonl is not JSON.`, { cause });
+			}
+			if (event === null || typeof event !== 'object' || Array.isArray(event)) {
+				throw new MilliframeError(`Line ${index + 1} of job ${jobId}'s events.jsonl is not an event.`);
+			}
+			return event as Record<string, unknown>;
+		});
+}
+
+/** Where the four variables `fromEnv` reads are, by name: exactly one of them names where files go. */
+const ENV_DESTINATIONS = ['MILLIFRAME_UNIX_SOCKET', 'MILLIFRAME_SERVER_URL', 'MILLIFRAME_CLI', 'MILLIFRAME_API_KEY'] as const;
+
+function processEnv(): Record<string, string | undefined> {
+	return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
+}
+
+/** What a check runs: one pack, over one file, with its options, asked for what it hands on or not. */
+interface PackRun extends CheckOptions {
+	contentType: string;
+	options: Record<string, unknown> | undefined;
+	payload: boolean;
+	call: string;
+}
+
+const EXTENSION_RE = /^[A-Za-z0-9]{1,16}$/;
+
+function textList(value: unknown, label: string): string[] {
+	if (!Array.isArray(value) || !value.every((item) => typeof item === 'string' && item.trim().length > 0)) {
+		throw new ValidationError(`${label} must be a list of non-empty strings.`, { code: 'invalid_request' });
+	}
+	return [...value];
+}
+
+function flag(value: unknown, label: string): boolean {
+	if (typeof value !== 'boolean') throw new ValidationError(`${label} must be true or false.`, { code: 'invalid_request' });
+	return value;
+}
+
+const REGION_MEMBERS = new Set(['page', 'bbox_pt', 'exemption']);
+
+function region(value: RedactRegion): Record<string, unknown> {
+	if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+		throw new ValidationError('A region is { page, bbox_pt: [x0, y0, x1, y1] } and an exemption where it has one.', { code: 'invalid_request' });
+	}
+	const unknown = Object.keys(value).filter((member) => !REGION_MEMBERS.has(member));
+	if (unknown.length > 0) {
+		// Nothing dropped in silence: a misspelt exemption would redact under none.
+		throw new ValidationError(`A region takes page, bbox_pt and exemption, and no ${unknown.sort().join(', ')}.`, { code: 'invalid_request' });
+	}
+	const page = value.page;
+	const box = value.bbox_pt;
+	if (typeof page !== 'number' || !Number.isInteger(page) || page < 1) {
+		throw new ValidationError("A region's page is a whole number from 1.", { code: 'invalid_request' });
+	}
+	if (!Array.isArray(box) || box.length !== 4 || !box.every((side) => typeof side === 'number' && Number.isFinite(side))) {
+		throw new ValidationError("A region's bbox_pt is four numbers: x0, y0, x1, y1 in the page's own units.", { code: 'invalid_request' });
+	}
+	const bound: Record<string, unknown> = { page, bbox_pt: [...box] };
+	if (value.exemption !== undefined) bound.exemption = value.exemption;
+	return bound;
+}
+
+/** The extension a model file is read by: the one given, or the one `filename` ends in, without its dot. */
+function weightExtension(given: string | undefined, filename: string | undefined): string | undefined {
+	if (given !== undefined) {
+		const bare = given.startsWith('.') ? given.slice(1) : given;
+		if (!EXTENSION_RE.test(bare)) {
+			throw new ValidationError(`extension ${JSON.stringify(given)} is not a file extension (1 to 16 letters and digits).`, { code: 'invalid_request' });
+		}
+		return bare.toLowerCase();
+	}
+	const tail = extensionOf(filename).slice(1);
+	return EXTENSION_RE.test(tail) ? tail : undefined;
+}
+
 /**
  * Asks the API whether it is open: one GET request to `/v1/status`, sent and read as `MilliframeClient.status()` does.
  *
@@ -357,6 +486,44 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			timeoutMs: options.timeoutMs ?? 60_000,
 			maxRetries: options.maxRetries ?? 1
 		});
+	}
+
+	/**
+	 * A client for the one place the environment says files go, from four variables, exactly one of them set:
+	 * `MILLIFRAME_UNIX_SOCKET` (your own `mf-server --unix PATH`, reached with no network), `MILLIFRAME_SERVER_URL` (your
+	 * own server over TCP) or `MILLIFRAME_API_KEY` (the Cloud API; `MILLIFRAME_BASE_URL` points it elsewhere).
+	 * `MILLIFRAME_CLI` names the Milliframe CLI, which the Python SDK runs: here it is refused, as is any two of them or
+	 * none, with a `ValidationError` that says which. `env` defaults to `process.env`.
+	 */
+	static fromEnv(
+		env: Record<string, string | undefined> = processEnv(),
+		options: Omit<ClientOptions, 'baseUrl' | 'runtime' | 'apiKey' | 'unixSocket' | 'localAdapter'> = {}
+	): MilliframeClient<'cloud' | 'self_hosted'> {
+		const value = (name: string): string => (typeof env[name] === 'string' ? (env[name] as string).trim() : '');
+		const chosen = ENV_DESTINATIONS.filter((name) => value(name).length > 0);
+		if (chosen.length > 1) {
+			throw new ValidationError(`${chosen.join(' and ')} are both set. Each sends your files to a different place: keep one of them.`, {
+				code: 'invalid_request'
+			});
+		}
+		if (chosen.length === 0) {
+			throw new ValidationError(
+				'Say where files go: set MILLIFRAME_UNIX_SOCKET to your own server\'s socket, MILLIFRAME_SERVER_URL to its address, ' +
+					'or MILLIFRAME_API_KEY for the Milliframe Cloud API.',
+				{ code: 'invalid_request' }
+			);
+		}
+		const [name] = chosen;
+		if (name === 'MILLIFRAME_CLI') {
+			throw new ValidationError(
+				'MILLIFRAME_CLI names the Milliframe CLI, which the Python SDK runs (runtime local_nano). In Node.js, run mf-server ' +
+					'and set MILLIFRAME_UNIX_SOCKET or MILLIFRAME_SERVER_URL.',
+				{ code: 'invalid_request' }
+			);
+		}
+		if (name === 'MILLIFRAME_UNIX_SOCKET') return MilliframeClient.fromLocalServer(undefined, { ...options, unixSocket: value(name) });
+		if (name === 'MILLIFRAME_SERVER_URL') return MilliframeClient.fromLocalServer(value(name), options);
+		return new MilliframeClient<'cloud'>({ ...options, apiKey: value(name), baseUrl: value('MILLIFRAME_BASE_URL') || BASE_URL, runtime: 'cloud' });
 	}
 
 	private requireApiKey(): string {
@@ -663,7 +830,8 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	 * (`job.reserved`): one scan, or the minutes of `maxDurationSec`, four hours (14400 s) when none is stated, so state
 	 * it to reserve less. A job none of them can cover is refused before it runs: `PaymentRequiredError`, whose
 	 * members say how far short it is, or `RateLimitError` (`sandbox_quota_exceeded`) once the Sandbox's month is used
-	 * up. `outputTtlSec` is 3600 to 78000 s.
+	 * up. `outputTtlSec` is 3600 to 78000 s. Name the packs to run (`model` or `models`): no pack is chosen for a job that
+	 * names none, and a job that does is a `ValidationError` before anything is sent.
 	 */
 	async createJob(options: CreateJobOptions): Promise<BatchJob> {
 		if (this.runtime !== 'cloud') {
@@ -676,11 +844,11 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			throw new ValidationError("Either 'sourceUri' or 'data' is required.", { code: 'invalid_request' });
 		}
 
+		// The Cloud runs the packs a job names and no other: none is chosen for a job that names none.
 		const { models, modelVersions } = normalizeModels({
 			model: options.model,
 			models: options.models,
-			modelVersions: options.modelVersions,
-			defaultModel: 'pii-video'
+			modelVersions: options.modelVersions
 		});
 		const output = validateOutput(options.output ?? 'both');
 		checkBounds('chunkSec', options.chunkSec, 5, 300);
@@ -833,12 +1001,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			const job = await this.getJob(jobId);
 			if (isTerminalStatus(job.status)) {
 				if (options.throwOnFailure && job.status === 'failed') {
-					const code = job.error?.code ?? 'job_failed';
-					const message = job.error?.message ?? `Job ${job.job_id} failed.`;
-					throw new ApiError(`Job ${job.job_id} failed (${code}): ${message}`, {
-						code,
-						body: job
-					});
+					throw jobFailed(job);
 				}
 				return job;
 			}
@@ -1012,8 +1175,11 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	 *   browser pack, which run the pack they mount (`status().models` names its version).
 	 * - On the Cloud API, which has none of them: a `mode` other than enforce, `sessionId` and `payload: true`.
 	 * - `output` says what a run delivers, and its custody record binds it (`'both'` on the Cloud by default). A
-	 *   self-hosted server delivers the event (`'json'`), and the payload as well under `payload: true` (`'both'`); a
-	 *   browser pack, the event: another `output` there is refused.
+	 *   self-hosted server and a browser pack deliver the event (`'json'`), and the payload as well under
+	 *   `payload: true` (`'both'`): another `output` there is refused.
+	 *
+	 * The Cloud runs the packs a job names (`model`, `models`) and no other, so a Cloud call that names none is refused.
+	 * A self-hosted server and a browser pack run the packs they mount where a call names none.
 	 *
 	 * `filename`, `contentType` and `mediaKind` say what the data is: the Cloud API reads them, a self-hosted server is
 	 * sent the content type, and a browser pack reads the data itself.
@@ -1021,13 +1187,14 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	 * Every event is held to what it says before it is returned (`semantics`): `ok` is the boolean its verdict fixes, a
 	 * refusal hands nothing on and recommends no release, no output is the input's own digest. An event from a
 	 * self-hosted server or a browser pack that carries a receipt is held to it as well: its digest, its result, the
-	 * input sent and, from a server, the request sent (its JSON answer binds `output` json). Anything that does not hold
+	 * input sent and the request sent (an answer of the event alone binds `output` json). Anything that does not hold
 	 * throws `VerificationError` in place of a result. What pays for a Cloud job, and what it reserves while it runs,
 	 * are as `createJob` says.
 	 *
-	 * `payload: true` (a self-hosted server) answers with an `Analysis`: the event, and what a pack handed on in place
-	 * of the input (doc-redact's redacted PDF, agent-payload-cdr's sanitized message) as a `Payload`, or `null` where
-	 * the event binds none. Before it is returned, the payload's SHA-256 is held to `custody.outputs_sha256.<name>`,
+	 * `payload: true` (a self-hosted server, or a browser pack whose adapter hands back what it hands on:
+	 * `MountedPack`, `BrowserPackWorker`) answers with an `Analysis`: the event, and what a pack handed on in place of
+	 * the input (doc-redact's redacted PDF, agent-payload-cdr's sanitized message) as a `Payload`, or `null` where the
+	 * event binds none. Before it is returned, the payload's SHA-256 is held to `custody.outputs_sha256.<name>`,
 	 * the event to its own result digest and custody digest, the input to `input_sha256`, and the request it was sent
 	 * (packs, `modelOptions`, `mode`) to `params_sha256`, so a document made from other options than yours is refused;
 	 * doc-redact's terms are bound by their number, never hashed. Anything that does not hold throws
@@ -1048,8 +1215,8 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		if (this.runtime === 'cloud') {
 			if (payload) {
 				throw new ValidationError(
-					'payload: true is for a self-hosted server. A Cloud job hands its payload on as an output of the job: ' +
-						"downloadOutput(job, { artifact: 'redacted_pdf' }) fetches it and checks its digest.",
+					'payload: true is for a self-hosted server or a browser pack. A Cloud job hands its payload on as an output of the job: ' +
+						"downloadOutput(job, { artifact: 'redacted_pdf' }) fetches it and checks its digest, and redactPdf() and sanitizePayload() wait for the job and fetch it.",
 					{ code: 'invalid_request' }
 				);
 			}
@@ -1110,8 +1277,8 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		const delivered = payload ? 'both' : 'json';
 		if (options.output !== undefined && options.output !== delivered) {
 			throw new ValidationError(
-				`output: '${options.output}': ${here} answers with the event (output 'json')` +
-					(this.runtime === 'self_hosted' ? ", and with the payload a pack hands on as well under payload: true (output 'both')." : '.'),
+				`output: '${options.output}': ${here} answers with the event (output 'json'), and with the payload a pack hands on ` +
+					"as well under payload: true (output 'both').",
 				{ code: 'invalid_request' }
 			);
 		}
@@ -1129,27 +1296,22 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		}
 
 		if (this.runtime === 'browser_wasm') {
-			if (payload) {
-				throw new ValidationError(
-					'payload: true is for a self-hosted server; a browser pack answers with its event alone here.',
-					{ code: 'invalid_request' }
-				);
-			}
 			if (!this.localAdapter) {
 				throw new LocalRuntimeError(
 					"runtime='browser_wasm' requires a mounted localAdapter (e.g. from WasmRuntime.mount(...))."
 				);
 			}
 			const bytes = await normalizeBytes(options.data);
-			const browserEvent = await this.localAdapter.analyze(bytes, {
-				models: named ? resolvedModels : undefined,
-				modelOptions: options.modelOptions,
-				mode,
-				sessionId: options.sessionId
-			});
-			// Held to what it says and, where it carries a receipt, to that receipt and the bytes it read.
-			await heldToCustody(browserEvent, null, bytes, 'the browser pack', null, 'json', false);
-			return browserEvent as AnalyzeResult<R>;
+			// Held to what it says and, where it carries a receipt, to that receipt, the bytes it read and the request it
+			// was sent; with the payload, to the payload's digest as well, and refused without a receipt.
+			const held = await analyzeLocally(
+				this.localAdapter,
+				bytes,
+				{ models: named ? resolvedModels : undefined, modelOptions: options.modelOptions, mode, sessionId: options.sessionId },
+				payload,
+				'the browser pack'
+			);
+			return payload ? held : (held.event as AnalyzeResult<R>);
 		}
 
 		const bytes = await normalizeBytes(options.data);
@@ -1185,6 +1347,320 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		// request sent.
 		const { event: verified } = await heldToCustody(answer, null, bytes, `${this.baseUrl}/v1/analyze`, request, 'json', false);
 		return verified as AnalyzeResult<R>;
+	}
+
+	/**
+	 * Check a PDF with doc-forensics: text a reader cannot see, instructions written for an AI, black boxes over text that
+	 * is still there, edits made after the file was first saved. One call on every runtime: on the Cloud API a job is
+	 * submitted and waited for, and its events fetched; on your own server or a browser pack the event comes back at
+	 * once. Every answer is held to its custody record before it is returned (`Analysis`): its digests, the input sent,
+	 * the request sent and its result. `evidenceText` puts the file's own text beside its digest.
+	 */
+	async auditPdf(data: Uint8Array | ArrayBuffer | Blob, options: AuditPdfOptions = {}): Promise<Analysis> {
+		const asked: Record<string, unknown> = {};
+		if (options.evidenceText !== undefined && flag(options.evidenceText, 'evidenceText')) asked.evidence_text = true;
+		return this.runPack('doc-forensics', data, {
+			...options,
+			filename: options.filename ?? 'document.pdf',
+			contentType: 'application/pdf',
+			options: asked,
+			payload: false,
+			call: 'auditPdf()'
+		});
+	}
+
+	/**
+	 * Check a Word, Excel or PowerPoint file (`.docx`, `.xlsx`, `.pptx`, legacy `.doc`, `.xls`, `.ppt`) or an `.eml`
+	 * message with office-forensics: hidden text, very hidden sheets, macros, tracked changes that still hold deleted
+	 * text. As `auditPdf` runs, and `evidenceText` likewise.
+	 */
+	async auditOffice(data: Uint8Array | ArrayBuffer | Blob, options: AuditOfficeOptions = {}): Promise<Analysis> {
+		const asked: Record<string, unknown> = {};
+		if (options.evidenceText !== undefined && flag(options.evidenceText, 'evidenceText')) asked.evidence_text = true;
+		const filename = options.filename ?? 'document.bin';
+		return this.runPack('office-forensics', data, {
+			...options,
+			filename,
+			contentType: options.contentType ?? guessContentType(filename) ?? 'application/octet-stream',
+			options: asked,
+			payload: false,
+			call: 'auditOffice()'
+		});
+	}
+
+	/**
+	 * Cut text, images and shapes out of a PDF for good with doc-redact, and check the result: the event and the redacted
+	 * PDF (`payload.bytes`), held to its custody record (its SHA-256 among it) before they are returned; `payload` is
+	 * `null` where the pack refused the file and wrote nothing. `terms` never reach any answer, log or record. With no
+	 * `rules`, `terms` or `regions`, the pack runs every rule it has.
+	 */
+	async redactPdf(data: Uint8Array | ArrayBuffer | Blob, options: RedactPdfOptions = {}): Promise<Analysis> {
+		const asked: Record<string, unknown> = {};
+		if (options.rules !== undefined) asked.rules = options.rules === 'all' ? 'all' : textList(options.rules, "rules (a list of rule names, or 'all')");
+		if (options.terms !== undefined && options.terms.length > 0) asked.deny_terms = textList(options.terms, 'terms');
+		if (options.regions !== undefined && options.regions.length > 0) {
+			if (!Array.isArray(options.regions)) throw new ValidationError('regions must be a list of boxes.', { code: 'invalid_request' });
+			asked.regions = options.regions.map(region);
+		}
+		if (options.exemption !== undefined) asked.exemption = options.exemption;
+		if (options.fill !== undefined) {
+			if (options.fill !== 'black' && options.fill !== 'white') throw new ValidationError("fill is 'black' or 'white'.", { code: 'invalid_request' });
+			asked.fill = options.fill;
+		}
+		if (options.allowUndecodableText !== undefined) asked.allow_undecodable_text = flag(options.allowUndecodableText, 'allowUndecodableText');
+		return this.runPack('doc-redact', data, {
+			...options,
+			filename: options.filename ?? 'document.pdf',
+			contentType: 'application/pdf',
+			options: asked,
+			payload: true,
+			call: 'redactPdf()'
+		});
+	}
+
+	/**
+	 * Take out of an agent's payload (an MCP JSON-RPC message, any JSON, or text such as a tool result or a fetched page)
+	 * what a model reads and a person does not see, with agent-payload-cdr: the event and the payload to hand on in its
+	 * place (`payload.bytes`), held to the event's custody record. `payload` is `null` where the input passes as it came
+	 * (verdict `ok`) or nothing may pass (`block`): the event's verdict says which.
+	 */
+	async sanitizePayload(payload: string | Uint8Array | ArrayBuffer, options: SanitizePayloadOptions = {}): Promise<Analysis> {
+		const bytes = typeof payload === 'string' ? new TextEncoder().encode(payload) : await normalizeBytes(payload);
+		const asText = options.asText !== undefined && flag(options.asText, 'asText');
+		const asked: Record<string, unknown> = { input: asText ? 'text' : 'payload' };
+		if (options.imageHosts !== undefined) asked.image_hosts = textList(options.imageHosts, 'imageHosts');
+		if (options.plain !== undefined) asked.plain = flag(options.plain, 'plain');
+		if (options.toolPin !== undefined) {
+			if (options.toolPin === null || typeof options.toolPin !== 'object' || Array.isArray(options.toolPin)) {
+				throw new ValidationError('toolPin must be the pin object an earlier tools/list was pinned to.', { code: 'invalid_request' });
+			}
+			asked.tool_pin = options.toolPin;
+		}
+		let first = 0;
+		while (first < bytes.length && (bytes[first] === 0x20 || bytes[first] === 0x09 || bytes[first] === 0x0a || bytes[first] === 0x0d)) first += 1;
+		const asJson = !asText && (bytes[first] === 0x7b || bytes[first] === 0x5b);
+		return this.runPack('agent-payload-cdr', bytes, {
+			...options,
+			filename: options.filename ?? (asJson ? 'payload.json' : 'payload.txt'),
+			contentType: asJson ? 'application/json' : 'text/plain; charset=utf-8',
+			options: asked,
+			payload: true,
+			call: 'sanitizePayload()'
+		});
+	}
+
+	/**
+	 * Judge a model file (`.safetensors`, `.gguf`, `.onnx`, a pickle or a PyTorch archive) with agent-payload-cdr's weight
+	 * gate: what in it runs code when it is loaded, and whether it can be read whole. The event's verdict is `block`
+	 * (`recommended_action` `quarantine_artifact`) for a file that must not be loaded, and the event is held to its
+	 * custody record like every check's. In a page, `auditWeightFile()` of `milliframe/browser` judges a file of any size
+	 * from the stretches of it the gate asks for, without holding it in memory.
+	 */
+	async auditWeights(data: Uint8Array | ArrayBuffer | Blob, options: AuditWeightsOptions = {}): Promise<Analysis> {
+		const named = (data as unknown as { name?: unknown }).name;
+		const filename = options.filename ?? (typeof named === 'string' && named.length > 0 ? named : 'model.bin');
+		const asked: Record<string, unknown> = { input: 'artifact' };
+		const extension = weightExtension(options.extension, filename);
+		if (extension !== undefined) asked.extension = extension;
+		if (options.allowedGlobals !== undefined) {
+			if (!Array.isArray(options.allowedGlobals) || !options.allowedGlobals.every((pair) => Array.isArray(pair) && pair.length === 2 && pair.every((part) => typeof part === 'string' && part.length > 0))) {
+				throw new ValidationError('allowedGlobals must be a list of [module, name] pairs.', { code: 'invalid_request' });
+			}
+			asked.allowed_globals = options.allowedGlobals.map((pair) => [...pair]);
+		}
+		if (options.trustedDomains !== undefined) asked.trusted_domains = textList(options.trustedDomains, 'trustedDomains');
+		return this.runPack('agent-payload-cdr', data, {
+			...options,
+			filename,
+			contentType: 'application/octet-stream',
+			options: asked,
+			payload: false,
+			call: 'auditWeights()'
+		});
+	}
+
+	/**
+	 * The events a Cloud job wrote (its `events.jsonl`), each read with every number kept as it was written. The job's
+	 * receipt is verified before anything is fetched, the file is held to its digest once it is, and each event to what it
+	 * says; where the receipt binds an event's result (a document job writes one event), that event is held to it too.
+	 */
+	async readEvents(job: BatchJob): Promise<InferenceEvent[]> {
+		if (this.runtime !== 'cloud') {
+			throw new ValidationError("readEvents() reads a Cloud job's events; a self-hosted server and a browser pack answer with the event itself.", {
+				code: 'invalid_request'
+			});
+		}
+		const events = eventLines(await this.downloadOutput(job, { artifact: 'events_jsonl' }), job.job_id);
+		for (const event of events) {
+			const said = semanticProblems(event);
+			if (said.length > 0) throw verificationError(`An event of job ${job.job_id} contradicts itself.`, said);
+		}
+		if (job.custody?.outputs_sha256 && Object.prototype.hasOwnProperty.call(job.custody.outputs_sha256, 'result')) {
+			if (events.length !== 1) {
+				throw new VerificationError(`Job ${job.job_id}'s receipt binds one event's result, and its events.jsonl holds ${events.length}.`, {
+					problems: [`events.jsonl holds ${events.length} events, and the receipt binds the result of one`],
+					codes: [ProblemCode.RESULT_UNBOUND]
+				});
+			}
+			const { problems } = await verifyCustody(job, { event: events[0] });
+			const found = problems.filter((problem) => problem.code !== ProblemCode.INPUT_AS_OUTPUT);
+			if (found.length > 0) throw verificationError(`Job ${job.job_id}'s event does not hold to its receipt.`, found);
+		}
+		return events as unknown as InferenceEvent[];
+	}
+
+	/**
+	 * One pack over one file, on whichever runtime this client is, and its answer held before it is returned. On a
+	 * self-hosted server and a browser pack, `analyze()` holds what it sends and what comes back; an answer that carries
+	 * no custody record vouches for nothing and is refused. On the Cloud API, the job's.
+	 */
+	private async runPack(model: string, data: Uint8Array | ArrayBuffer | Blob, run: PackRun): Promise<Analysis> {
+		const bytes = await normalizeBytes(data);
+		if (bytes.byteLength < 1) throw new ValidationError(`${run.call} was given an empty file: there is nothing to check.`, { code: 'invalid_request' });
+		const modelOptions = run.options !== undefined && Object.keys(run.options).length > 0 ? ({ [model]: run.options } as ModelOptionsMap) : undefined;
+		if (this.runtime === 'cloud') {
+			// How the job is waited for is said before anything is uploaded or submitted.
+			for (const [label, value] of [['waitTimeoutMs', run.waitTimeoutMs], ['pollIntervalMs', run.pollIntervalMs]] as const) {
+				if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
+					throw new ValidationError(`${label} must be a number of milliseconds above 0.`, { code: 'invalid_request' });
+				}
+			}
+			return this.runPackJob(model, bytes, modelOptions, run);
+		}
+		const unwaited = given({ waitTimeoutMs: run.waitTimeoutMs, pollIntervalMs: run.pollIntervalMs });
+		const here = this.runtime === 'self_hosted' ? 'a self-hosted server' : 'a browser pack';
+		if (unwaited.length > 0) {
+			throw new ValidationError(`${unwaited.join(' and ')} say how a Cloud job is waited for; ${here} answers within the call.`, {
+				code: 'invalid_request'
+			});
+		}
+		let analysis: Analysis;
+		if (this.runtime === 'browser_wasm') {
+			const adapter = this.localAdapter;
+			if (!adapter) throw new LocalRuntimeError("runtime='browser_wasm' requires a mounted localAdapter (e.g. from WasmRuntime.mount(...)).");
+			const mounts = Object.keys(adapter.models());
+			if (!mounts.includes(model)) {
+				throw new ValidationError(`${run.call} runs ${model}; this browser pack mounts ${mounts.join(', ') || 'nothing'}.`, { code: 'invalid_request' });
+			}
+			analysis = await analyzeLocally(adapter, bytes, { models: [model], modelOptions, mode: 'enforce' }, run.payload, 'the browser pack');
+		} else if (run.payload) {
+			analysis = await this.analyze({ data: bytes, filename: run.filename, contentType: run.contentType, model, modelOptions, payload: true });
+		} else {
+			const event = (await this.analyze({ data: bytes, filename: run.filename, contentType: run.contentType, model, modelOptions })) as InferenceEvent;
+			analysis = { event, payload: null };
+		}
+		if (analysis.event.custody === null || analysis.event.custody === undefined) {
+			throw new VerificationError(`The answer to ${run.call} carries no custody record, so nothing vouches for it.`, {
+				problems: ['the answer has no custody record'],
+				codes: [ProblemCode.RECEIPT_MISSING]
+			});
+		}
+		return analysis;
+	}
+
+	/**
+	 * A check on the Cloud API: the file uploaded once, the job submitted with a key of its own (a retry of the submission
+	 * cannot run it twice) and waited for; then its events and the file it hands on fetched, and held. Where the account
+	 * runs as many jobs as it may (`concurrency_limit`), the submission waits for room: `waitTimeoutMs` bounds the wait for
+	 * room and for the job together. `downloadOutput`
+	 * holds the job's receipt before it fetches anything, and each file to its digest; then the one event to the receipt
+	 * beside the input sent, and the receipt to the request this client sent, which the job's own statement of it could
+	 * differ from.
+	 */
+	private async runPackJob(model: string, bytes: Uint8Array, modelOptions: ModelOptionsMap | undefined, run: PackRun): Promise<Analysis> {
+		const output: OutputMode = run.payload ? 'both' : 'json';
+		const deadline = Date.now() + (run.waitTimeoutMs ?? 600_000);
+		const upload = await this.uploadBytes(bytes, { filename: run.filename ?? 'input.bin', contentType: run.contentType });
+		const key = submissionKey();
+		let job: BatchJob;
+		for (let pause = run.pollIntervalMs ?? 1_000; ; pause = Math.min(pause * 1.5, 10_000)) {
+			try {
+				job = await this.createJob({
+					sourceUri: upload.source_uri,
+					filename: run.filename,
+					contentType: run.contentType,
+					model,
+					mediaKind: 'document',
+					modelOptions,
+					output,
+					idempotencyKey: key
+				});
+				break;
+			} catch (error) {
+				// The account runs as many jobs as it may at once. A refused submission leaves nothing behind (no job, no
+				// reservation), so it goes again under the same key once one may have ended, until the check's time is up.
+				const left = deadline - Date.now();
+				if (!(error instanceof RateLimitError) || error.code !== 'concurrency_limit' || left <= 0) throw error;
+				await sleepMs(Math.min(error.retryAfterSec !== undefined ? error.retryAfterSec * 1000 : pause, left, 30_000));
+			}
+		}
+		if (!isTerminalStatus(job.status)) {
+			job = await this.waitForJob(job.job_id, { pollIntervalMs: run.pollIntervalMs, timeoutMs: Math.max(deadline - Date.now(), 1) });
+		}
+		if (job.status !== 'completed') throw jobFailed(job);
+		const custody = job.custody;
+		if (custody === null || custody === undefined) {
+			throw new VerificationError(`Job ${job.job_id} carries no custody receipt, so nothing vouches for its answer.`, {
+				problems: ['the job has no custody record'],
+				codes: [ProblemCode.RECEIPT_MISSING]
+			});
+		}
+		const events = eventLines(await this.downloadOutput(job, { artifact: 'events_jsonl' }), job.job_id);
+		if (events.length !== 1) throw new MilliframeError(`A document job answers with one event; job ${job.job_id}'s events.jsonl holds ${events.length}.`);
+		const [event] = events;
+		const { verification, problems } = await verifyCustody(job, { inputBytes: bytes, event });
+		if (problems.length > 0) throw verificationError(`Job ${job.job_id}'s answer does not hold to its receipt.`, problems);
+		if (verification.checkedFiles.result !== true) {
+			throw new VerificationError(`Job ${job.job_id}'s receipt binds no result, so nothing vouches for its answer.`, {
+				problems: ['custody.outputs_sha256.result is missing'],
+				codes: [ProblemCode.RESULT_UNBOUND]
+			});
+		}
+		const wanted = await computeParamsSha256({ models: [model], modelOptions: modelOptions as Record<string, Record<string, unknown>> | undefined, output, mode: 'enforce' });
+		if (wanted !== custody.params_sha256) {
+			throw new VerificationError(
+				`Job ${job.job_id}'s receipt binds another request than the one sent (${model}, its options, output ${output}): what ran is not what was asked.`,
+				{ problems: ['params_sha256 is not the hash of the request that was sent'], codes: [ProblemCode.REQUEST_MISMATCH] }
+			);
+		}
+		return { event: event as unknown as InferenceEvent, payload: run.payload ? await this.jobPayload(job, event) : null, job };
+	}
+
+	/**
+	 * The one payload a held job hands on, fetched from the link the job states and held to the digest its receipt binds;
+	 * `null` where the receipt binds none. A receipt that binds one the job states no link for is refused: its file
+	 * cannot be had, and nothing stands in for it.
+	 */
+	private async jobPayload(job: BatchJob, event: Record<string, unknown>): Promise<Analysis['payload']> {
+		const outputs = job.custody?.outputs_sha256 ?? {};
+		const bound = Object.keys(outputs).filter((name) => name !== 'result' && name !== 'events_jsonl' && name !== 'output_media');
+		if (bound.length === 0) return null;
+		if (bound.length > 1) {
+			throw new VerificationError(`Job ${job.job_id} binds ${bound.length} payloads (${bound.sort().join(', ')}): a check hands on one.`, {
+				problems: bound.map((name) => `outputs_sha256.${name} is one of several payloads bound`),
+				codes: [ProblemCode.PAYLOADS_AMBIGUOUS]
+			});
+		}
+		const [name] = bound;
+		const url = job.artifacts?.structured_urls?.[name] ?? job.artifacts?.output_media_urls?.[name];
+		if (!url) {
+			throw new VerificationError(
+				`Job ${job.job_id} binds a payload (${name}) and states no link to it: an API from before payloads were handed on. Nothing stands in for it.`,
+				{ problems: [`outputs_sha256.${name} is bound and was not handed back`], codes: [ProblemCode.PAYLOAD_MISSING] }
+			);
+		}
+		const digest = outputs[name];
+		const fetched = await this.downloadOutput(url, { verifyDigest: false });
+		if ((await sha256Bytes(fetched)) !== digest) {
+			throw new VerificationError(`The ${name} job ${job.job_id} handed on is not the file its receipt binds.`, {
+				problems: [`${name} is not the file the job's custody record binds`],
+				codes: [ProblemCode.OUTPUT_MISMATCH]
+			});
+		}
+		const models = (event.models ?? {}) as Record<string, Record<string, unknown> | undefined>;
+		const contentType =
+			name === 'redacted_pdf' ? 'application/pdf' : models['agent-payload-cdr']?.payload === 'text' ? 'text/plain; charset=utf-8' : 'application/json';
+		return { name, filename: name === 'redacted_pdf' ? 'redacted.pdf' : name === 'sanitized_payload' ? 'sanitized' : null, contentType, sha256: digest, bytes: fetched };
 	}
 
 	/**

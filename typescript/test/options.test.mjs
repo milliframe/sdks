@@ -135,8 +135,8 @@ test('output must be what the answer binds', async () => {
 	for (const [output, payload] of [['both', false], ['media', false], ['json', true], ['media', true]]) {
 		await refused(own, new RegExp(`^output: '${output}': .*output 'json'.*output 'both'`), { model: 'doc-forensics', output, payload });
 	}
-	for (const output of ['both', 'media']) {
-		await refused(browser, new RegExp(`^output: '${output}': a browser pack answers with the event \\(output 'json'\\)\\.$`), { model: 'doc-forensics', output });
+	for (const [output, payload] of [['both', false], ['media', false], ['json', true], ['media', true]]) {
+		await refused(browser, new RegExp(`^output: '${output}': a browser pack answers with the event \\(output 'json'\\), .*payload: true \\(output 'both'\\)\\.$`), { model: 'doc-forensics', output, payload });
 	}
 	// What the answer binds is asked for: an event (json).
 	await own.analyze({ data, model: 'doc-forensics', output: 'json' });

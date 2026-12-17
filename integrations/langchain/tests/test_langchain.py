@@ -176,8 +176,10 @@ class ToolTest(_Fakes):
         fake = self.fake("cloud", deliver_payloads=False)
         fake.script("doc-redact", lambda data, options: redaction(b"%PDF-1.7 redacted", [{"page": 1, "bbox_pt": [1, 2, 3, 4]}]))
         answer = MilliframeRedactPDF(guard=fake.guard()).invoke(_call("milliframe_redact_pdf", {"path": str(folder / "release.pdf")}))
+        # A job that lists no link to the file it binds is refused: nothing stands in for it, and nothing is written.
         self.assertEqual(answer.status, "error")
-        self.assertIn("so nothing was written to release.redacted.pdf", answer.content)
+        self.assertIn("states no link to it", answer.content)
+        self.assertFalse((folder / "release.redacted.pdf").exists())
         self.assertFalse((folder / "release.redacted.pdf").exists())
 
     def test_toolkit(self) -> None:

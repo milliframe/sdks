@@ -24,6 +24,23 @@ state = milliframe.status()
 print(state.status, state.open, state.message)
 ```
 
+### Checks: one call and one answer on every runtime
+
+`audit_pdf`, `audit_office`, `redact_pdf` (and `redact_pdf_to`), `sanitize_payload` and `audit_weights` each run one pack over one file and return an `Analysis`, wherever the client points: the event, and the file the pack hands on (`payload`: the redacted PDF, the sanitized message), held to the event's custody record. On the Cloud API a check is a job. It uploads the file once, submits the job under an idempotency key of its own and waits for it. Then it fetches the job's events and the file it hands on, and holds them to its receipt and to the request you sent (`analysis.job` is the job). Where the account runs as many jobs as it may at once, a check waits for room (`wait_timeout` bounds both waits). Through the CLI the record is held to the request the CLI was given. A job that ends without an answer raises `JobFailedError`.
+
+```python
+from milliframe import Client
+
+client = Client.from_env()  # MILLIFRAME_UNIX_SOCKET, MILLIFRAME_SERVER_URL, MILLIFRAME_CLI or MILLIFRAME_API_KEY: exactly one
+audit = client.audit_pdf("invoice.pdf", evidence_text=True)
+print(audit.event.fused_verdict, [reason.code for reason in audit.event.reason_codes])
+client.redact_pdf_to("contract.pdf", "contract.redacted.pdf", rules="all", terms=["Jane Roe"])
+cleaned = client.sanitize_payload(open("tool-result.json", encoding="utf-8").read())  # payload None: passes as it came, or nothing may
+weights = client.audit_weights("model.pkl")  # block + quarantine_artifact: never load it
+```
+
+`read_events(job)` reads a Cloud job's `events.jsonl` once its receipt holds. A Cloud call names the packs it runs (`model` or `models`); none is chosen for one that names none. A self-hosted server and the CLI run the packs they are given where a call names none.
+
 ### Hosted Cloud API (presigned upload + batch job)
 
 ```python
@@ -88,7 +105,7 @@ if result.payload is not None:
 
 Every answer is held to what it says as well: `ok` is true exactly when `fused_verdict` is `"ok"` (`ok: false` alone is no failure: a redaction is `flag_segment`, a refusal `block`), a `block` verdict binds no file and recommends no release, and a transformed answer (any verdict but `ok`) binds no output under the input's own digest: only a clean pass-through may hand its input on unchanged. A plain `analyze` holds a server's answer to its receipt, your input and your request too.
 
-The server sends the file beside the event. Before `analyze` returns, the client checks the file's SHA-256 against the digest in the event's custody record, the event against its own digests, your input against `input_sha256`, and your request against `params_sha256`. So a PDF made with other options than the ones you sent is refused, a lost options header included. Terms count by their number only, so other terms of the same number can't be told apart. If anything differs it raises `VerificationError` and returns nothing. A pack that answers in JSON alone gives `result.payload is None`. `SubprocessMfBackend` does the same with the local CLI, but skips the request check: your options go straight to the CLI on its standard input, so nothing on the way can drop them. On the Cloud API the file is an output of the job, fetched with `cloud.download_output(job, artifact="redacted_pdf")`.
+The server sends the file beside the event. Before `analyze` returns, the client checks the file's SHA-256 against the digest in the event's custody record, the event against its own digests, your input against `input_sha256`, and your request against `params_sha256`. So a PDF made with other options than the ones you sent is refused, a lost options header included. Terms count by their number only, so other terms of the same number can't be told apart. If anything differs it raises `VerificationError` and returns nothing. A pack that answers in JSON alone gives `result.payload is None`. `SubprocessMfBackend` does the same with the local CLI, but `analyze` skips the request check: your options go straight to the CLI on its standard input, so nothing on the way can drop them. The checks hold it there all the same. On the Cloud API the file is an output of the job, fetched with `cloud.download_output(job, artifact="redacted_pdf")`.
 
 With `--listen 127.0.0.1:8080` in place of `--unix`, use `Client.from_local_server("http://127.0.0.1:8080")` from a container that joins the server's network (`docker run --rm --network=container:mf ...`): a `--network=none` container publishes no port.
 
@@ -105,7 +122,7 @@ cli_client = Client(
 event = cli_client.analyze(file="invoice.pdf", model="doc-forensics")
 ```
 
-`SubprocessMfBackend` runs `mf analyze` once a call and gives it the file and your `model_options` on its standard input, never on its command line: any user of the machine can read a command line (`ps`), and doc-redact's options name what a document is redacted of. With `output_dir`, the CLI writes what `output` asks for and its receipt binds that: `"both"` (the default) writes the file a pack hands on, and `"json"` writes none. It runs the pack files it is given and names each session after the file, so a version pin (`model@version`) or a `session_id` is refused rather than dropped. To stand in for the CLI (in tests, say), subclass `LocalNanoBackend` and pass it as `local_backend`.
+`SubprocessMfBackend` runs `mf analyze` once a call and gives it the file and your `model_options` on its standard input, never on its command line: any user of the machine can read a command line (`ps`), and doc-redact's options name what a document is redacted of. With `output_dir`, the CLI writes what `output` asks for and its receipt binds that: `"both"` (the default) writes the file a pack hands on, and `"json"` writes none. It runs the pack files it is given (every one of them where a call names no `model`) and names each session after the file, so a version pin (`model@version`) or a `session_id` is refused rather than dropped. To stand in for the CLI (in tests, say), subclass `LocalNanoBackend` and pass it as `local_backend`.
 
 ### Offline custody digest & webhook verification
 
@@ -129,6 +146,9 @@ def is_from_milliframe(raw_body: bytes, headers: dict) -> bool:
 
 ## What 0.3.0 changes
 
+- A Cloud call names its packs: `create_job` and `analyze` on the Cloud no longer run `pii-video` when no `model` or `models` is given, and raise `ValidationError` before sending. Through the CLI a call that names none runs every pack it is given, as a server does.
+- The checks (`audit_pdf`, `audit_office`, `redact_pdf`, `redact_pdf_to`, `sanitize_payload`, `audit_weights`), `read_events(job)` and `Client.from_env()` are new. `JobFailedError` (an `ApiError`, with `job_id` and `retryable`) is what a check, and `wait_for_job(raise_on_failure=True)`, raises for a job that ended without an answer. An `Analysis` may carry its `job`.
+
 - A Cloud job is counted in minutes of media and scans and is never charged on its own, as the API now has it: `create_quote`, `Quote`, `QuoteLine`, `Accept` and `accept=` on `create_job` / `analyze` are gone. A job runs on what the plan includes each month, then on unit packs, or in the Sandbox.
 - `create_job`'s answer states what the job reserves while it runs (`job.reserved`, a `Reserved`) beside `funding`, `watermark` and `max_duration_sec`; `quote_id`, `ceiling_usd` and `hold_usd` are gone, and `JobBilling.billed_usd` is `0.0`.
 - `PaymentRequiredError` says how far short a job is: `unit`, `needed`, `plan_left`, `packs_left` and `resets_on`.
@@ -149,6 +169,7 @@ Every exception inherits from `milliframe.MilliframeError`:
 - `RateLimitError` (HTTP `429`; `.code` is `concurrency_limit`, or `sandbox_quota_exceeded`, which is never asked again; `.retry_after` when the server names a wait)
 - `ServiceUnavailableError` (HTTP `503`; `.code == "not_open"` while the hosted API is not open, raised at once and never retried)
 - `ApiError` (all HTTP errors including `5xx`, with `.status_code`, `.code`, `.reasons`, `.body`)
+- `JobFailedError` (a job that ended `failed` or `expired`: `.job_id`, `.code`, `.retryable`; an `ApiError`)
 - `JobTimeoutError` (polling timeout in `wait_for_job`)
 - `LocalRuntimeError` (no local runtime configured, the CLI not found, or a CLI run that failed)
 - `VerificationError` (an answer that does not hold to its custody record or contradicts itself, raised by `analyze` in place of a result, and by `download_output(job, ...)` before any request for a receipt that does not hold and after it for bytes the job does not bind; `.problems` lists each mismatch and `.codes` names each kind, such as `ok_contradicts_verdict`, `refusal_binds_output`, `input_as_output`, `output_unbound` or `key_family`)

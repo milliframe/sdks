@@ -7,8 +7,8 @@
     print(check.summary())
 
 Four checks, each run by one Milliframe pack: :meth:`Guard.audit_pdf` (doc-forensics), :meth:`Guard.audit_office`
-(office-forensics), :meth:`Guard.sanitize_payload` (agent-payload-cdr) and :meth:`Guard.redact_pdf` (doc-redact).
-Every answer's custody record is recomputed here before it is returned.
+(office-forensics), :meth:`Guard.sanitize_payload` (agent-payload-cdr) and :meth:`Guard.redact_pdf` (doc-redact). Each is
+the SDK's own check of that name, and every answer's custody record is recomputed before it is returned.
 """
 
 from __future__ import annotations

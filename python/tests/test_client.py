@@ -511,7 +511,7 @@ class CloudClientTest(_LoopbackMixin, unittest.TestCase):
         self.assertEqual(attempts["get"], 2)
 
         with self.assertRaises(ApiError):
-            client.create_job(source_uri="https://example.com/clip.mp4", media_kind="video")
+            client.create_job(source_uri="https://example.com/clip.mp4", model="pii-video", media_kind="video")
         self.assertEqual(attempts["post"], 1)
 
         # With an Idempotency-Key, transient 503 on POST /v1/analyze IS retried safely.
@@ -535,6 +535,7 @@ class CloudClientTest(_LoopbackMixin, unittest.TestCase):
         self.responder = flaky_idem
         replayed = client.create_job(
             source_uri="https://example.com/clip.mp4",
+            model="pii-video",
             media_kind="video",
             idempotency_key="idem-safe-retry-0001",
         )

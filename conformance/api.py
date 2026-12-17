@@ -138,11 +138,21 @@ METHODS: dict[tuple[str, str], str] = {
     ("get_receipt", "getReceipt"): "get_receipt",
     ("wait_for_job", "waitForJob"): "wait_for_job",
 }
+#: What a check sends: the requests of the methods run here, and nothing of its own.
+CHECK = "a check: upload_file, create_job (with media_kind document and an idempotency key), wait_for_job and download_output, each run here"
 #: Public methods that send the Cloud API nothing of their own, and what they do instead.
 NO_API_REQUEST: dict[tuple[str, str | None], str] = {
     ("download_output", "downloadOutput"): "fetches the link a job states, from storage, once the job's receipt holds",
     ("from_local_server", "fromLocalServer"): "makes a client of a self-hosted server",
+    ("from_env", "fromEnv"): "makes a client of the one place the environment names",
     ("local_backend", None): "the backend a local_nano client runs files through",
+    ("audit_pdf", "auditPdf"): CHECK,
+    ("audit_office", "auditOffice"): CHECK,
+    ("redact_pdf", "redactPdf"): CHECK,
+    ("redact_pdf_to", None): "redact_pdf, and the PDF it hands on written to a file",
+    ("sanitize_payload", "sanitizePayload"): CHECK,
+    ("audit_weights", "auditWeights"): CHECK,
+    ("read_events", "readEvents"): "fetches a job's events.jsonl through download_output, once the job's receipt holds",
 }
 
 

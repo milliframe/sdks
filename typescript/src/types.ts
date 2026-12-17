@@ -79,10 +79,64 @@ export interface DocForensicsOptions {
 	evidence_text?: boolean;
 }
 
+/** Options of office-forensics: the file's own text beside its digest, as doc-forensics takes it. */
+export interface OfficeForensicsOptions {
+	/** Put clipped samples of what was found into the answer. Default `false`: a finding names text by its SHA-256 alone. */
+	evidence_text?: boolean;
+}
+
+/** Options of doc-redact, as its request contract states them: every member optional, and no other. */
+export interface DocRedactOptions {
+	/** The rules to run (`us_ssn`, `us_ein`, `iban_mod97`, `luhn_pan`, `aba_routing`, `email`, `phone`, `dob`, `mrn`, `case_number`), or `'all'`. */
+	rules?: string[] | 'all';
+	/**
+	 * Words to cut out wherever they stand: a request lists them. A receipt binds their number, never their text, and a
+	 * job read back states that number alone (`{ count }`).
+	 */
+	deny_terms?: string[] | { count: number };
+	/** Boxes to cut out. */
+	regions?: RedactRegion[];
+	/** The exemption code every cut is made under (printable ASCII, at most 24 characters). */
+	exemption?: string | null;
+	fill?: 'black' | 'white';
+	/** Redact a page whose text cannot all be decoded, rather than refuse it. */
+	allow_undecodable_text?: boolean;
+}
+
+/** Options of agent-payload-cdr, as its request contract states them: every member optional, and no other. */
+export interface AgentPayloadCdrOptions {
+	/** What the input is: a payload (a message where it begins as JSON does, else a text), a text whatever it begins with, or a model artifact. */
+	input?: 'payload' | 'text' | 'artifact';
+	/** An artifact's file extension without its dot: how to read a file with no magic number (a pickle of protocol 0 or 1). */
+	extension?: string;
+	/** The pin a `tools/list` result is held to (`toolPin()` of `milliframe/browser`). */
+	tool_pin?: { schema: string; set_sha256: string; tools: Record<string, { sha256: string; leaves: Record<string, string> }> };
+	/** Hosts whose images a payload may keep (a leading `*.` allows every host under a domain). */
+	image_hosts?: string[];
+	/** The text is not Markdown or HTML: only what no reader sees is taken out. */
+	plain?: boolean;
+	/** `[module, name]` pairs a pickle may import beside the engine's list. */
+	allowed_globals?: Array<[string, string]>;
+	/** Operator domains an ONNX graph may use beside ONNX's own and ONNX Runtime's. */
+	trusted_domains?: string[];
+	/** Leave the digests of the stretches out of the record. */
+	bare?: boolean;
+}
+
 export interface ModelOptionsMap {
 	'pii-video'?: PiiVideoOptions;
 	'doc-forensics'?: DocForensicsOptions;
-	[modelId: string]: PiiVideoOptions | DocForensicsOptions | Record<string, unknown> | undefined;
+	'office-forensics'?: OfficeForensicsOptions;
+	'doc-redact'?: DocRedactOptions;
+	'agent-payload-cdr'?: AgentPayloadCdrOptions;
+	[modelId: string]:
+		| PiiVideoOptions
+		| DocForensicsOptions
+		| OfficeForensicsOptions
+		| DocRedactOptions
+		| AgentPayloadCdrOptions
+		| Record<string, unknown>
+		| undefined;
 }
 
 /** What the Milliframe status endpoint says about itself (backwards-compatible with 0.0.1). */
@@ -193,13 +247,17 @@ export interface Payload {
 }
 
 /**
- * A self-hosted server's answer when asked for the payload as well (`analyze({ payload: true })`): the event, and the
- * payload a pack handed on in place of the input, held to the event's custody record. `payload` is `null` exactly when
- * the event binds none: a pack that answers in JSON alone, or a run that handed nothing on.
+ * An answer held to its custody record: the event, and the payload a pack handed on in place of the input, held to the
+ * event's record. `analyze({ payload: true })` gives one (a self-hosted server, a browser pack), and so does each check
+ * (`auditPdf`, `redactPdf`, ...) on every runtime. `payload` is `null` exactly when the event binds none: a pack that
+ * hands nothing on, or a run that handed nothing on (agent-payload-cdr passes a clean input as it came, and hands on
+ * nothing it blocks).
  */
 export interface Analysis {
 	event: InferenceEvent;
 	payload: Payload | null;
+	/** The Cloud job that ran it, where a check ran on the Cloud API (its receipt is the event's record). */
+	job?: BatchJob;
 }
 
 /** Presigned direct-to-storage upload target returned by `POST /v1/uploads`. */
@@ -302,18 +360,39 @@ export interface CustodyVerification {
 	checkedFiles: Record<string, boolean>;
 }
 
-/** Local in-process adapter interface (implemented by `MountedPack` for zero-upload browser WASM). */
+/** What a pack that runs here (a browser mount, a pack worker) is asked to run: each member optional. */
+export interface LocalRunOptions {
+	/** The packs to run, by ID; left out, the pack runs every pack it mounts (a browser mount holds one). */
+	models?: string[];
+	modelOptions?: ModelOptionsMap;
+	mode?: AnalysisMode;
+	sessionId?: string;
+}
+
+/**
+ * What a pack that runs here answers when asked for the payload as well, before anything of it is held: the event as
+ * the pack wrote it, and what it handed on in place of the input, by the name its custody record binds it under.
+ */
+export interface LocalPayloadAnswer {
+	event: InferenceEvent;
+	payload: { name: string; bytes: Uint8Array; filename?: string | null; contentType?: string | null } | null;
+	/**
+	 * The output the event's custody record binds: `'both'` where the pack was asked for what it hands on (doc-redact's
+	 * `redact()`, agent-payload-cdr's `disarm()`), `'json'` where it hands nothing on and ran as `analyze()` does.
+	 */
+	output: OutputMode;
+}
+
+/**
+ * A pack that runs in this process or in a worker of it: `MountedPack` (a browser mount) and `BrowserPackWorker` (one in
+ * a Web Worker). Each hands back what the pack wrote; `MilliframeClient` (`runtime: 'browser_wasm'`) holds it to its
+ * custody record, and to the request it was sent, before it returns anything.
+ */
 export interface LocalAnalyzeAdapter {
 	models(): Record<string, string>;
-	analyze(
-		input: Uint8Array | ArrayBuffer,
-		options?: {
-			models?: string[];
-			modelOptions?: ModelOptionsMap;
-			mode?: AnalysisMode;
-			sessionId?: string;
-		}
-	): InferenceEvent | Promise<InferenceEvent>;
+	analyze(input: Uint8Array | ArrayBuffer, options?: LocalRunOptions): InferenceEvent | Promise<InferenceEvent>;
+	/** Run as `analyze()` does, and hand back what the pack handed on beside the event (`analyze({ payload: true })`). */
+	analyzePayload?(input: Uint8Array | ArrayBuffer, options?: LocalRunOptions): LocalPayloadAnswer | Promise<LocalPayloadAnswer>;
 }
 
 export interface ClientOptions<R extends ClientRuntime = ClientRuntime> {
@@ -398,14 +477,90 @@ export interface AnalyzeOptions extends CreateJobOptions {
 }
 
 /**
- * `analyze()` asked for the payload as well (a self-hosted server only): what a pack handed on in place of the input
- * (doc-redact's redacted PDF, agent-payload-cdr's sanitized message), held to the event's custody record before it is
- * returned in an `Analysis`. A Cloud job hands its payload on as an output of the job instead:
- * `downloadOutput(job, { artifact: 'redacted_pdf' })`. Kept apart from `AnalyzeOptions`, so options typed as those
- * are the call of before.
+ * `analyze()` asked for the payload as well (a self-hosted server or a browser pack): what a pack handed on in place of
+ * the input (doc-redact's redacted PDF, agent-payload-cdr's sanitized message), held to the event's custody record
+ * before it is returned in an `Analysis`. A Cloud job hands its payload on as an output of the job instead:
+ * `downloadOutput(job, { artifact: 'redacted_pdf' })`, or `redactPdf()` and `sanitizePayload()`, which wait for the job
+ * and fetch it. Kept apart from `AnalyzeOptions`, so options typed as those are the call of before.
  */
 export interface PayloadOption {
 	payload?: boolean;
+}
+
+/**
+ * What every check takes (`auditPdf`, `auditOffice`, `redactPdf`, `sanitizePayload`, `auditWeights`). On the Cloud API
+ * a check is a job: the file is uploaded once, the job is submitted with an idempotency key of its own and waited for,
+ * and its events and the file it hands on are fetched and held to its receipt. How it is waited for is the Cloud's
+ * alone: a runtime that answers within the call refuses `waitTimeoutMs` and `pollIntervalMs`.
+ */
+export interface CheckOptions {
+	/** The file's name, as the Cloud API and a self-hosted server are told it. */
+	filename?: string;
+	/**
+	 * On the Cloud API, the longest a check waits, in milliseconds [600000]: for room to submit its job where the account
+	 * runs as many jobs as it may at once (`concurrency_limit`), then for the job.
+	 */
+	waitTimeoutMs?: number;
+	/** On the Cloud API, the first wait between two reads of the job, in milliseconds [1000]. */
+	pollIntervalMs?: number;
+}
+
+export interface AuditPdfOptions extends CheckOptions {
+	/**
+	 * Put the file's own text into the answer beside its digest (`DocForensicsOptions.evidence_text`): what hidden or
+	 * injected text says, what an edit changed. Default `false`: a finding names that text by its SHA-256 alone.
+	 */
+	evidenceText?: boolean;
+}
+
+export interface AuditOfficeOptions extends CheckOptions {
+	/** Put the file's own text into the answer beside its digest, as for `auditPdf`. Default `false`. */
+	evidenceText?: boolean;
+	/** The file's media type; taken from its name where it has one. */
+	contentType?: string;
+}
+
+/** A box doc-redact cuts out of one page, in the page's own units (points). */
+export interface RedactRegion {
+	page: number;
+	bbox_pt: [number, number, number, number];
+	/** The exemption code the box is cut out under (doc-redact's rulebook names them). */
+	exemption?: string | null;
+}
+
+export interface RedactPdfOptions extends CheckOptions {
+	/** The rules to run (`us_ssn`, `email`, ...), or `'all'`. With no rules, terms or regions, the pack runs every rule it has. */
+	rules?: string[] | 'all';
+	/** Words to cut out wherever they stand. Never written to any answer, log or record: a receipt binds their number. */
+	terms?: string[];
+	/** Boxes to cut out. */
+	regions?: RedactRegion[];
+	/** The exemption code every cut is made under. */
+	exemption?: string;
+	/** What a cut is filled with. */
+	fill?: 'black' | 'white';
+	/** Redact a page whose text cannot all be decoded, rather than refuse it. */
+	allowUndecodableText?: boolean;
+}
+
+export interface SanitizePayloadOptions extends CheckOptions {
+	/** Read the payload as text whatever it begins with (a document that opens with a bracket is no broken message). */
+	asText?: boolean;
+	/** Hosts whose images may stay (`*.example.org` for a whole domain). */
+	imageHosts?: string[];
+	/** The text is not Markdown or HTML: only what no reader sees is taken out. */
+	plain?: boolean;
+	/** The pin a `tools/list` result is held to (`toolPin()` of `milliframe/browser`, or `mf cdr-agent --write-pin`). */
+	toolPin?: Record<string, unknown>;
+}
+
+export interface AuditWeightsOptions extends CheckOptions {
+	/** The file's extension without its dot (`safetensors`, `gguf`, `pkl`); taken from `filename` where it has one. */
+	extension?: string;
+	/** `[module, name]` pairs a pickle may import beside the engine's list. */
+	allowedGlobals?: Array<[string, string]>;
+	/** Operator domains an ONNX graph may use beside ONNX's own and ONNX Runtime's. */
+	trustedDomains?: string[];
 }
 
 const MODEL_ID_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -417,11 +572,15 @@ const VALID_MEDIA_KINDS: readonly MediaKind[] = ['video', 'audio', 'image', 'doc
 /** The hosted media cap: four hours of video or audio a job, in seconds. */
 export const MAX_MEDIA_DURATION_SEC = 14400;
 
+/**
+ * `model` or `models` as the packs to run, each pin (`model@version`, `modelVersions`) beside them. No pack is chosen for
+ * a call that names none: that is a `ValidationError` here, and a runtime that runs the packs it mounts (a self-hosted
+ * server, a browser pack) is asked with no list at all.
+ */
 export function normalizeModels(input: {
 	model?: string;
 	models?: string[];
 	modelVersions?: Record<string, string>;
-	defaultModel?: string;
 }): { models: string[]; modelVersions?: Record<string, string> } {
 	if (input.model !== undefined && input.models !== undefined) {
 		throw new ValidationError("Pass either 'model' or 'models', not both.", { code: 'invalid_request' });
@@ -431,10 +590,11 @@ export function normalizeModels(input: {
 		rawList = [...input.models];
 	} else if (input.model !== undefined) {
 		rawList = [input.model];
-	} else if (input.defaultModel !== undefined) {
-		rawList = [input.defaultModel];
 	} else {
-		throw new ValidationError('At least one model must be specified.', { code: 'invalid_request' });
+		throw new ValidationError(
+			"Name the pack to run: model: 'doc-forensics', say, or models: [...] for several. No pack is chosen for a call that names none.",
+			{ code: 'invalid_request' }
+		);
 	}
 
 	if (rawList.length < 1 || rawList.length > 32) {

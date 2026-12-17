@@ -6,13 +6,16 @@ from __future__ import annotations
 import dataclasses
 import hmac
 import json
+import math
 import mimetypes
 import os
 import socket
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence, overload
 
@@ -23,6 +26,7 @@ from ._version import BASE_URL, LOCAL_SERVER_URL, USER_AGENT
 from .errors import (
     ApiError,
     AuthenticationError,
+    JobFailedError,
     JobTimeoutError,
     LocalRuntimeError,
     MilliframeError,
@@ -32,13 +36,14 @@ from .errors import (
     api_error_from_response,
 )
 from . import semantics
-from .local import LocalNanoBackend
+from .local import LocalNanoBackend, SubprocessMfBackend
 from .types import (
     MAX_MEDIA_DURATION_SEC,
     Analysis,
     BatchJob,
     CustodyReceipt,
     InferenceEvent,
+    Payload,
     Status,
     UploadTarget,
     normalize_models,
@@ -46,7 +51,7 @@ from .types import (
     validate_mode,
     validate_output,
 )
-from .verification import _verify_custody, canonical_json, sha256_bytes
+from .verification import _verify_custody, canonical_json, compute_params_sha256, sha256_bytes
 
 _VALID_RUNTIMES = ("cloud", "self_hosted", "local_nano")
 _RETRYABLE_STATUS_CODES = (429, 502, 503, 504)
@@ -209,6 +214,181 @@ def _in_pieces(data: bytes) -> Iterator[bytes]:
         yield bytes(view[start : start + _UPLOAD_PIECE_BYTES])
 
 
+def _job_failed(job: BatchJob) -> JobFailedError:
+    """A job that ended without an answer, as the error it is: its error's code and word, or ``job_failed`` / ``expired``."""
+    code = job.error.code if job.error is not None else ("job_failed" if job.status == "failed" else job.status)
+    if job.error is not None:
+        message = job.error.message
+    else:
+        message = "it expired before it gave an answer" if job.status == "expired" else "it gave no answer"
+    return JobFailedError(
+        f"Job {job.job_id} ended {job.status} ({code}): {message}",
+        job_id=job.job_id,
+        code=code,
+        retryable=bool(job.error is not None and job.error.retryable),
+        body=job.raw,
+    )
+
+
+def _event_lines(data: bytes, job_id: str) -> list[dict[str, Any]]:
+    """The events of a job's ``events.jsonl``, each a JSON object."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise MilliframeError(f"Job {job_id}'s events.jsonl is not UTF-8.") from err
+    events: list[dict[str, Any]] = []
+    for number, line in enumerate((line for line in text.split("\n") if line.strip()), 1):
+        try:
+            event = json.loads(line)
+        except ValueError as err:
+            raise MilliframeError(f"Line {number} of job {job_id}'s events.jsonl is not JSON.") from err
+        if not isinstance(event, dict):
+            raise MilliframeError(f"Line {number} of job {job_id}'s events.jsonl is not an event.")
+        events.append(event)
+    return events
+
+
+def _hold_request(receipt: CustodyReceipt, model: str, model_options: Mapping[str, Any] | None, output: str) -> None:
+    """Hold a record to the request this client sent: its one pack, the options as sent, the output asked for and mode
+    ``enforce``, bound as the engine binds them (doc-redact's terms by their number, never their text). Every other
+    digest vouches for what ran; this one says it ran what was asked."""
+    try:
+        wanted = compute_params_sha256([model], model_options=model_options, output=output, mode="enforce")
+    except (TypeError, ValueError, OverflowError) as err:
+        raise ValidationError(f"The request has no canonical form ({err}), so no answer to it can be held to it.", code="invalid_request") from None
+    if not hmac.compare_digest(wanted, receipt.params_sha256):
+        raise VerificationError(
+            f"The custody record binds another request than the one sent ({model}, its options, output {output}): "
+            "what ran is not what was asked.",
+            problems=("params_sha256 is not the hash of the request that was sent",),
+            codes=(semantics.REQUEST_MISMATCH,),
+        )
+
+
+#: The four variables :meth:`Client.from_env` reads: exactly one of them names where files go.
+_ENV_DESTINATIONS = ("MILLIFRAME_UNIX_SOCKET", "MILLIFRAME_SERVER_URL", "MILLIFRAME_CLI", "MILLIFRAME_API_KEY")
+_NO_DESTINATION = (
+    "Say where files go: set MILLIFRAME_UNIX_SOCKET to your own server's socket, MILLIFRAME_SERVER_URL to its "
+    "address, MILLIFRAME_CLI to the Milliframe CLI on this machine, or MILLIFRAME_API_KEY for the Milliframe Cloud API."
+)
+#: A signed pack's file name ends so: a folder in ``MILLIFRAME_PACKS`` gives every such file in it.
+_PACK_SUFFIX = ".mfpack"
+
+
+def _pack_files(value: str) -> list[Path]:
+    """The pack files ``MILLIFRAME_PACKS`` names: each file as given, each folder's ``.mfpack`` files by name, separated
+    as ``PATH`` is. Raises :class:`ValidationError` for a name that is neither, a folder with none, or nothing at all."""
+    packs: list[Path] = []
+    for raw in value.split(os.pathsep):
+        if not raw.strip():
+            continue
+        place = Path(raw.strip()).expanduser()
+        if place.is_dir():
+            found = sorted(path for path in place.iterdir() if path.name.endswith(_PACK_SUFFIX) and path.is_file())
+            if not found:
+                raise ValidationError(f"MILLIFRAME_PACKS names a folder with no {_PACK_SUFFIX} file in it ({place.name}).", code="invalid_request")
+            packs.extend(found)
+        elif place.is_file():
+            packs.append(place)
+        else:
+            raise ValidationError(f"MILLIFRAME_PACKS names {place.name}, which is neither a pack file nor a folder.", code="invalid_request")
+    if not packs:
+        raise ValidationError("MILLIFRAME_CLI runs the packs MILLIFRAME_PACKS names: set it to the pack files, or to their folder.", code="invalid_request")
+    return packs
+
+
+def _text_list(value: Any, label: str) -> list[str]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or not all(isinstance(item, str) and item.strip() for item in value):
+        raise ValidationError(f"{label} must be a list of non-empty strings.", code="invalid_request")
+    return list(value)
+
+
+def _flag(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValidationError(f"{label} must be True or False.", code="invalid_request")
+    return value
+
+
+_REGION_MEMBERS = frozenset({"page", "bbox_pt", "exemption"})
+
+
+def _region(region: Any) -> dict[str, Any]:
+    """A box doc-redact cuts out: ``{"page": 1, "bbox_pt": [x0, y0, x1, y1]}`` and its ``exemption`` where it has one."""
+    if not isinstance(region, Mapping):
+        raise ValidationError('A region is {"page": N, "bbox_pt": [x0, y0, x1, y1]}.', code="invalid_request")
+    unknown = sorted(str(member) for member in region if member not in _REGION_MEMBERS)
+    if unknown:
+        # Nothing dropped in silence: a misspelt exemption would redact under none.
+        raise ValidationError(f"A region takes page, bbox_pt and exemption, and no {', '.join(unknown)}.", code="invalid_request")
+    page = region.get("page")
+    box = region.get("bbox_pt")
+    if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+        raise ValidationError("A region's page is a whole number from 1.", code="invalid_request")
+    if (
+        not isinstance(box, (list, tuple))
+        or len(box) != 4
+        or not all(isinstance(side, (int, float)) and not isinstance(side, bool) and math.isfinite(side) for side in box)
+    ):
+        raise ValidationError("A region's bbox_pt is four numbers: x0, y0, x1, y1 in the page's own units.", code="invalid_request")
+    out: dict[str, Any] = {"page": page, "bbox_pt": [float(side) for side in box]}
+    if region.get("exemption") is not None:
+        out["exemption"] = region["exemption"]
+    return out
+
+
+def _weight_extension(given: str | None, filename: str | None) -> str | None:
+    """The extension a model file is read by: the one given, or the one ``filename`` ends in, without its dot."""
+    if given is not None:
+        bare = given[1:] if given.startswith(".") else given
+        if not isinstance(bare, str) or not bare.isascii() or not bare.isalnum() or not 1 <= len(bare) <= 16:
+            raise ValidationError(f"extension {given!r} is not a file extension (1 to 16 letters and digits).", code="invalid_request")
+        return bare.lower()
+    tail = Path(filename).suffix[1:] if filename else ""
+    return tail.lower() if tail and tail.isascii() and tail.isalnum() and len(tail) <= 16 else None
+
+
+def _input_size(file: str | Path | bytes | bytearray | memoryview) -> int:
+    if isinstance(file, (bytes, bytearray, memoryview)):
+        return len(file)
+    path = Path(file)
+    if not path.is_file():
+        raise ValidationError(f"Input file does not exist: {path}", code="invalid_request")
+    return path.stat().st_size
+
+
+def _replaceable_pdf(path: Path) -> bool:
+    """Whether a redacted PDF may take the place of the file at ``path``: a regular file named ``.pdf`` whose first
+    bytes are ``%PDF-``, so that a script or a config file that only quotes one is never replaced."""
+    try:
+        if path.suffix.lower() != ".pdf" or not path.is_file():
+            return False
+        with path.open("rb") as handle:
+            return handle.read(5) == b"%PDF-"
+    except OSError:
+        return False
+
+
+def _write_new(target: Path, data: bytes, *, overwrite: bool) -> None:
+    """Write ``data`` to ``target``: created there or not at all, or with ``overwrite`` replaced whole, never left half
+    written."""
+    if not overwrite:
+        try:
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError as err:
+            raise ValidationError(f"{target.name} already exists: choose another path or pass overwrite=True.", code="invalid_request") from err
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+        return
+    handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=".redacting-", suffix=".pdf")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+        os.replace(temporary, target)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
 class Client:
     """Unified Milliframe client for the Cloud API, self-hosted containers, and a local runtime (the Milliframe CLI)."""
 
@@ -305,6 +485,48 @@ class Client:
             headers=headers,
             unix_socket=unix_socket,
         )
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None, *, timeout: float | None = None) -> Client:
+        """A client for the one place the environment says files go, from four variables, exactly one of them set.
+
+        - ``MILLIFRAME_UNIX_SOCKET``: your own server's socket (``mf-server --unix PATH`` in a ``--network=none``
+          container, with the socket's folder mounted). Nothing leaves the machine.
+        - ``MILLIFRAME_SERVER_URL``: your own server over TCP, such as ``http://127.0.0.1:8080``.
+        - ``MILLIFRAME_CLI``: the Milliframe CLI (``mf``), by its path or its name on ``PATH``. It runs the packs
+          ``MILLIFRAME_PACKS`` names (pack files, or folders of them, separated as ``PATH`` is) under the licence
+          ``MILLIFRAME_LICENSE`` names, if they need one. Nothing leaves the machine, and no server runs.
+        - ``MILLIFRAME_API_KEY``: the Milliframe Cloud API (``MILLIFRAME_BASE_URL`` points it elsewhere).
+
+        Two of them at once, or none, is a :class:`ValidationError` that says which: each sends files to a different
+        place, and none is guessed. ``environ`` defaults to ``os.environ``.
+        """
+        env = os.environ if environ is None else environ
+        values = {name: (env.get(name) or "").strip() for name in _ENV_DESTINATIONS}
+        chosen = [name for name in _ENV_DESTINATIONS if values[name]]
+        if len(chosen) > 1:
+            raise ValidationError(
+                f"{' and '.join(chosen)} are both set. Each sends your files to a different place: keep one of them.",
+                code="invalid_request",
+            )
+        if not chosen:
+            raise ValidationError(_NO_DESTINATION, code="invalid_request")
+        extra: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
+        if values["MILLIFRAME_CLI"]:
+            license_path = (env.get("MILLIFRAME_LICENSE") or "").strip()
+            backend = SubprocessMfBackend(
+                packs=_pack_files(env.get("MILLIFRAME_PACKS") or ""),
+                mf_bin=values["MILLIFRAME_CLI"],
+                license_path=license_path or None,
+                **extra,
+            )
+            return cls(runtime="local_nano", local_backend=backend)
+        if values["MILLIFRAME_UNIX_SOCKET"]:
+            return cls.from_local_server(unix_socket=values["MILLIFRAME_UNIX_SOCKET"], **extra)
+        if values["MILLIFRAME_SERVER_URL"]:
+            return cls.from_local_server(values["MILLIFRAME_SERVER_URL"], **extra)
+        base_url = (env.get("MILLIFRAME_BASE_URL") or "").strip() or BASE_URL
+        return cls(api_key=values["MILLIFRAME_API_KEY"], base_url=base_url, **extra)
 
     @property
     def local_backend(self) -> LocalNanoBackend | None:
@@ -571,6 +793,9 @@ class Client:
         so state it to reserve less. A job none of them can cover is refused before it runs:
         :class:`PaymentRequiredError`, whose members say how far short it is, or :class:`RateLimitError`
         (``sandbox_quota_exceeded``) once the Sandbox's month is used up. ``output_ttl_sec`` is 3600 to 78000 s.
+
+        Name the packs to run (``model`` or ``models``): no pack is chosen for a job that names none, and a job that
+        does is a :class:`ValidationError` before anything is sent.
         """
         if self.runtime != "cloud":
             raise ValidationError(
@@ -582,12 +807,8 @@ class Client:
         if source_uri is None and file is None:
             raise ValidationError("Either 'source_uri' or 'file' is required.", code="invalid_request")
 
-        resolved_models, resolved_versions = normalize_models(
-            model=model,
-            models=models,
-            model_versions=model_versions,
-            default_model="pii-video",
-        )
+        # The Cloud runs the packs a job names and no other: none is chosen for a job that names none.
+        resolved_models, resolved_versions = normalize_models(model=model, models=models, model_versions=model_versions)
         validate_output(output)
         _check_bounds("chunk_sec", chunk_sec, 5, 300)
         _check_bounds("output_ttl_sec", output_ttl_sec, 3600, 78000)
@@ -751,13 +972,7 @@ class Client:
             job = self.get_job(job_id)
             if job.is_terminal:
                 if raise_on_failure and job.is_failed:
-                    err_code = job.error.code if job.error else "job_failed"
-                    err_msg = job.error.message if job.error else f"Job {job.job_id} failed."
-                    raise ApiError(
-                        f"Job {job.job_id} failed ({err_code}): {err_msg}",
-                        code=err_code,
-                        body=job.raw,
-                    )
+                    raise _job_failed(job)
                 return job
 
             remaining = deadline - time.monotonic()
@@ -1058,6 +1273,9 @@ class Client:
           payload as well under ``payload=True`` (``"both"``): another ``output`` there is refused. With ``output_dir``
           the CLI writes what ``output`` asks for (``"both"`` by default).
 
+        The Cloud runs the packs a job names (``model``, ``models``) and no other, so a Cloud call that names none is
+        refused. A self-hosted server and the Milliframe CLI run the packs they are given where a call names none.
+
         ``filename``, ``content_type`` and ``media_kind`` say what the file is: the Cloud API reads them, a self-hosted
         server is sent the content type, and the local CLI reads the file itself.
 
@@ -1190,12 +1408,11 @@ class Client:
             backend = self._local_backend
             if backend is None:
                 raise LocalRuntimeError(_NO_LOCAL_BACKEND)
-            resolved_models, resolved_versions = normalize_models(
-                model=model,
-                models=models,
-                model_versions=model_versions,
-                default_model="pii-video",
-            )
+            # The CLI, as a server, runs every pack it is given where a call names none; none is chosen for it here.
+            if model is not None or models is not None:
+                resolved_models, resolved_versions = normalize_models(model=model, models=models, model_versions=model_versions)
+            else:
+                resolved_models, resolved_versions = [], (dict(model_versions) if model_versions else None)
             data_bytes: bytes | None = None
             file_path: Path | None = None
             if isinstance(file, (bytes, bytearray, memoryview)):
@@ -1299,6 +1516,411 @@ class Client:
             output="json",
             payload_asked=False,
         ).event
+
+    # --- the checks: one pack, one file, one answer held on every runtime ------------------------------------------
+
+    def audit_pdf(
+        self,
+        file: str | Path | bytes | bytearray | memoryview,
+        *,
+        filename: str | None = None,
+        evidence_text: bool = False,
+        wait_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> Analysis:
+        """Check a PDF with doc-forensics: text a reader cannot see, instructions written for an AI, black boxes over text
+        that is still there, edits made after the file was first saved.
+
+        One call on every runtime: on the Cloud API a job is submitted and waited for and its events fetched; on your own
+        server and through the CLI the event comes back at once. Every answer is held to its custody record before it is
+        returned (:class:`Analysis`): its digests, the input sent, the request sent and its result. ``evidence_text``
+        puts the file's own text beside its digest. ``wait_timeout`` (600 s) bounds how long a Cloud check waits, for room
+        to submit its job where the account runs as many jobs as it may at once and then for the job; it and
+        ``poll_interval`` are the Cloud's alone.
+        """
+        options = {"evidence_text": True} if _flag(evidence_text, "evidence_text") else None
+        return self._run_pack(
+            "doc-forensics", file, filename=filename or "document.pdf", content_type="application/pdf", options=options,
+            payload=False, wait_timeout=wait_timeout, poll_interval=poll_interval, call="audit_pdf()",
+        )  # fmt: skip
+
+    def audit_office(
+        self,
+        file: str | Path | bytes | bytearray | memoryview,
+        *,
+        filename: str | None = None,
+        content_type: str | None = None,
+        evidence_text: bool = False,
+        wait_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> Analysis:
+        """Check a Word, Excel or PowerPoint file (``.docx``, ``.xlsx``, ``.pptx``, legacy ``.doc``, ``.xls``, ``.ppt``) or
+        an ``.eml`` message with office-forensics: hidden text, very hidden sheets, macros, tracked changes that still hold
+        deleted text. As :meth:`audit_pdf` runs, and ``evidence_text`` likewise."""
+        options = {"evidence_text": True} if _flag(evidence_text, "evidence_text") else None
+        name = filename or (Path(file).name if isinstance(file, (str, os.PathLike)) else "document.bin")
+        return self._run_pack(
+            "office-forensics", file, filename=name, content_type=content_type or _guess_content_type(name) or "application/octet-stream",
+            options=options, payload=False, wait_timeout=wait_timeout, poll_interval=poll_interval, call="audit_office()",
+        )  # fmt: skip
+
+    def redact_pdf(
+        self,
+        file: str | Path | bytes | bytearray | memoryview,
+        *,
+        filename: str | None = None,
+        rules: Sequence[str] | str | None = None,
+        terms: Sequence[str] | None = None,
+        regions: Iterable[Mapping[str, Any]] | None = None,
+        exemption: str | None = None,
+        fill: str | None = None,
+        allow_undecodable_text: bool | None = None,
+        wait_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> Analysis:
+        """Cut text, images and shapes out of a PDF for good with doc-redact, and check the result: the event and the
+        redacted PDF (``payload.data``), held to the event's custody record (the PDF's SHA-256 among it) before they are
+        returned; ``payload`` is ``None`` where the pack refused the file and wrote nothing.
+
+        ``rules`` names rules (``us_ssn``, ``email``, ...) or is ``"all"``; ``terms`` are words to cut wherever they stand
+        (never written to any answer, log or record: a receipt binds their number); ``regions`` are boxes
+        ``{"page": 1, "bbox_pt": [x0, y0, x1, y1]}``. With none of the three, the pack runs every rule it has.
+        """
+        options: dict[str, Any] = {}
+        if rules is not None:
+            options["rules"] = "all" if rules == "all" else _text_list(rules, 'rules (a list of rule names, or "all")')
+        if terms:
+            options["deny_terms"] = _text_list(terms, "terms")
+        if regions:
+            options["regions"] = [_region(region) for region in regions]
+        if exemption is not None:
+            options["exemption"] = exemption
+        if fill is not None:
+            if fill not in ("black", "white"):
+                raise ValidationError('fill is "black" or "white".', code="invalid_request")
+            options["fill"] = fill
+        if allow_undecodable_text is not None:
+            options["allow_undecodable_text"] = _flag(allow_undecodable_text, "allow_undecodable_text")
+        return self._run_pack(
+            "doc-redact", file, filename=filename or "document.pdf", content_type="application/pdf", options=options or None,
+            payload=True, wait_timeout=wait_timeout, poll_interval=poll_interval, call="redact_pdf()",
+        )  # fmt: skip
+
+    def redact_pdf_to(
+        self,
+        file: str | Path | bytes | bytearray | memoryview,
+        output_path: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+        filename: str | None = None,
+        rules: Sequence[str] | str | None = None,
+        terms: Sequence[str] | None = None,
+        regions: Iterable[Mapping[str, Any]] | None = None,
+        exemption: str | None = None,
+        fill: str | None = None,
+        allow_undecodable_text: bool | None = None,
+        wait_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> Analysis:
+        """:meth:`redact_pdf`, and the redacted PDF written to ``output_path`` once it holds.
+
+        A file already at ``output_path`` is kept unless ``overwrite``, and ``overwrite`` replaces only a PDF (a file
+        named ``.pdf`` that starts with ``%PDF-``), never the input itself; both are checked before anything is sent and
+        again just before the write. A redaction is written whole or not at all. Where the pack refused the file and
+        handed nothing on, nothing is written and :class:`ApiError` says so (its ``body`` is the event).
+        """
+        target = Path(output_path).expanduser()
+        if target.exists() and not overwrite:
+            raise ValidationError(f"{target.name} already exists: choose another path or pass overwrite=True.", code="invalid_request")
+        if target.exists() and not _replaceable_pdf(target):
+            raise ValidationError(f"{target.name} is not a PDF (a file named .pdf that starts with %PDF-): a redacted file replaces only a PDF.", code="invalid_request")
+        if not target.parent.is_dir():
+            raise ValidationError(f"The folder for {target.name} does not exist.", code="invalid_request")
+        if not isinstance(file, (bytes, bytearray, memoryview)) and Path(file).expanduser().resolve() == target.resolve():
+            raise ValidationError("The output path is the input itself: write the redacted PDF to a new file.", code="invalid_request")
+        analysis = self.redact_pdf(
+            file, filename=filename, rules=rules, terms=terms, regions=regions, exemption=exemption, fill=fill,
+            allow_undecodable_text=allow_undecodable_text, wait_timeout=wait_timeout, poll_interval=poll_interval,
+        )  # fmt: skip
+        if analysis.payload is None:
+            details = analysis.event.models.get("doc-redact") or {}
+            state = details.get("state") if isinstance(details.get("state"), str) else analysis.event.fused_verdict
+            raise ApiError(f"doc-redact refused the file ({state}): nothing was written to {target.name}.", code=str(state), body=analysis.event.raw)
+        if target.exists() and (not overwrite or not _replaceable_pdf(target)):  # it may have changed while the check ran
+            raise ValidationError(f"{target.name} changed while the check ran and is not a PDF to replace: nothing was written over it.", code="invalid_request")
+        _write_new(target, analysis.payload.data, overwrite=overwrite)
+        return analysis
+
+    def sanitize_payload(
+        self,
+        payload: str | bytes | bytearray | memoryview,
+        *,
+        as_text: bool = False,
+        image_hosts: Sequence[str] | None = None,
+        plain: bool | None = None,
+        tool_pin: Mapping[str, Any] | None = None,
+        wait_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> Analysis:
+        """Take out of an agent's payload what a model reads and a person does not see, with agent-payload-cdr: the event
+        and the payload to hand on in its place (``payload.data``), held to the event's custody record. ``payload`` is
+        ``None`` where the input passes as it came (verdict ``ok``) or nothing may pass (``block``): the event says which.
+
+        ``payload`` is an MCP JSON-RPC message, any JSON, or text (a tool result, a fetched page); ``as_text`` reads it as
+        text whatever it begins with. ``image_hosts`` are hosts whose images may stay (``*.example.org`` for a whole
+        domain); ``plain`` says the text is not Markdown or HTML; ``tool_pin`` holds a ``tools/list`` result to a pin made
+        earlier.
+        """
+        if isinstance(payload, str):
+            data = payload.encode("utf-8")
+        elif isinstance(payload, (bytes, bytearray, memoryview)):
+            data = bytes(payload)
+        else:
+            raise ValidationError("payload must be text or bytes.", code="invalid_request")
+        reads_as_text = _flag(as_text, "as_text")
+        options: dict[str, Any] = {"input": "text" if reads_as_text else "payload"}
+        if image_hosts is not None:
+            options["image_hosts"] = _text_list(image_hosts, "image_hosts")
+        if plain is not None:
+            options["plain"] = _flag(plain, "plain")
+        if tool_pin is not None:
+            if not isinstance(tool_pin, Mapping):
+                raise ValidationError("tool_pin must be the pin object an earlier tools/list was pinned to.", code="invalid_request")
+            options["tool_pin"] = dict(tool_pin)
+        as_json = not reads_as_text and data.lstrip()[:1] in (b"{", b"[")
+        return self._run_pack(
+            "agent-payload-cdr", data, filename="payload.json" if as_json else "payload.txt",
+            content_type="application/json" if as_json else "text/plain; charset=utf-8", options=options, payload=True,
+            wait_timeout=wait_timeout, poll_interval=poll_interval, call="sanitize_payload()",
+        )  # fmt: skip
+
+    def audit_weights(
+        self,
+        file: str | Path | bytes | bytearray | memoryview,
+        *,
+        filename: str | None = None,
+        extension: str | None = None,
+        allowed_globals: Sequence[Sequence[str]] | None = None,
+        trusted_domains: Sequence[str] | None = None,
+        wait_timeout: float | None = None,
+        poll_interval: float | None = None,
+    ) -> Analysis:
+        """Judge a model file (``.safetensors``, ``.gguf``, ``.onnx``, a pickle or a PyTorch archive) with
+        agent-payload-cdr's weight gate: what in it runs code when it is loaded, and whether it can be read whole. The
+        event's verdict is ``block`` (``recommended_action`` ``quarantine_artifact``) for a file that must not be loaded,
+        and the event is held to its custody record like every check's. Through the CLI a file given by its path is
+        read by the CLI alone, and hashed here as it streams; ``extension`` (taken from the name where not given) says
+        how to read a file with no magic number, such as a pickle.
+        """
+        name = filename or (Path(file).name if isinstance(file, (str, os.PathLike)) else "model.bin")
+        options: dict[str, Any] = {"input": "artifact"}
+        read_as = _weight_extension(extension, name)
+        if read_as is not None:
+            options["extension"] = read_as
+        if allowed_globals is not None:
+            if isinstance(allowed_globals, (str, bytes)) or not all(
+                isinstance(pair, (list, tuple)) and len(pair) == 2 and all(isinstance(part, str) and part for part in pair) for pair in allowed_globals
+            ):
+                raise ValidationError("allowed_globals must be a list of [module, name] pairs.", code="invalid_request")
+            options["allowed_globals"] = [list(pair) for pair in allowed_globals]
+        if trusted_domains is not None:
+            options["trusted_domains"] = _text_list(trusted_domains, "trusted_domains")
+        return self._run_pack(
+            "agent-payload-cdr", file, filename=name, content_type="application/octet-stream", options=options, payload=False,
+            wait_timeout=wait_timeout, poll_interval=poll_interval, call="audit_weights()",
+        )  # fmt: skip
+
+    def read_events(self, job: BatchJob) -> list[InferenceEvent]:
+        """The events a Cloud job wrote (its ``events.jsonl``). The job's receipt is verified before anything is fetched,
+        the file is held to its digest once it is, and each event to what it says; where the receipt binds an event's
+        result (a document job writes one event), that event is held to it too."""
+        if self.runtime != "cloud":
+            raise ValidationError(
+                "read_events() reads a Cloud job's events; a self-hosted server and the CLI answer with the event itself.",
+                code="invalid_request",
+            )
+        raw = self.download_output(job, artifact="events_jsonl")
+        if not isinstance(raw, bytes):  # pragma: no cover - download_output returns bytes without a destination
+            raise MilliframeError("The job's events.jsonl did not come back as bytes.")
+        events = _event_lines(raw, job.job_id)
+        for event in events:
+            said = list(semantics.semantic_problems(event))
+            if said:
+                raise verification_error(f"An event of job {job.job_id} contradicts itself.", said)
+        outputs = job.custody.outputs_sha256 if job.custody is not None else None
+        if outputs and "result" in outputs:
+            if len(events) != 1:
+                raise VerificationError(
+                    f"Job {job.job_id}'s receipt binds one event's result, and its events.jsonl holds {len(events)}.",
+                    problems=(f"events.jsonl holds {len(events)} events, and the receipt binds the result of one",),
+                    codes=(semantics.RESULT_UNBOUND,),
+                )
+            _, found = _verify_custody(job, event=events[0])
+            problems = [problem for problem in found if problem.code != semantics.INPUT_AS_OUTPUT]
+            if problems:
+                raise verification_error(f"Job {job.job_id}'s event does not hold to its receipt.", problems)
+        try:
+            return [InferenceEvent.from_dict(event) for event in events]
+        except (KeyError, TypeError, ValueError) as err:
+            raise MilliframeError(f"An event of job {job.job_id} is not one this SDK can read.") from err
+
+    def _run_pack(
+        self,
+        model: str,
+        file: str | Path | bytes | bytearray | memoryview,
+        *,
+        filename: str,
+        content_type: str,
+        options: Mapping[str, Any] | None,
+        payload: bool,
+        wait_timeout: float | None,
+        poll_interval: float | None,
+        call: str,
+    ) -> Analysis:
+        """One pack over one file, on whichever runtime this client is, and its answer held before it is returned. On a
+        self-hosted server and through the CLI, :meth:`analyze` holds what it sends and what comes back, and the CLI's
+        record is held to the request it was given here (it states its options nowhere else); an answer that carries no
+        custody record vouches for nothing and is refused. On the Cloud API, the job's (:meth:`_run_pack_job`)."""
+        if _input_size(file) < 1:
+            raise ValidationError(f"{call} was given an empty file: there is nothing to check.", code="invalid_request")
+        model_options = {model: dict(options)} if options else None
+        if self.runtime == "cloud":
+            # How the job is waited for is said before anything is uploaded or submitted.
+            for label, value in (("wait_timeout", wait_timeout), ("poll_interval", poll_interval)):
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0):
+                    raise ValidationError(f"{label} must be a number of seconds above 0.", code="invalid_request")
+            return self._run_pack_job(model, file, filename, content_type, model_options, payload, wait_timeout, poll_interval)
+        here = "a self-hosted server" if self.runtime == "self_hosted" else "the Milliframe CLI"
+        unwaited = _given(wait_timeout=wait_timeout, poll_interval=poll_interval)
+        if unwaited:
+            raise ValidationError(f"{' and '.join(unwaited)} say how a Cloud job is waited for; {here} answers within the call.", code="invalid_request")
+        if payload:
+            analysis = self.analyze(file, filename=filename, content_type=content_type, model=model, model_options=model_options, payload=True)
+        else:
+            event = self.analyze(file, filename=filename, content_type=content_type, model=model, model_options=model_options)
+            analysis = Analysis(event=event)  # type: ignore[arg-type]
+        if analysis.event.custody is None:
+            raise VerificationError(
+                f"The answer to {call} carries no custody record, so nothing vouches for it.",
+                problems=("the answer has no custody record",),
+                codes=(semantics.RECEIPT_MISSING,),
+            )
+        if self.runtime == "local_nano":
+            _hold_request(analysis.event.custody, model, model_options, "both" if payload else "json")
+        return analysis
+
+    def _run_pack_job(
+        self,
+        model: str,
+        file: str | Path | bytes | bytearray | memoryview,
+        filename: str,
+        content_type: str,
+        model_options: Mapping[str, Any] | None,
+        payload: bool,
+        wait_timeout: float | None,
+        poll_interval: float | None,
+    ) -> Analysis:
+        """A check on the Cloud API: the file uploaded once, the job submitted with a key of its own (a retry of the
+        submission cannot run it twice) and waited for; then its events and the file it hands on fetched, and held. Where
+        the account runs as many jobs as it may (``concurrency_limit``), the submission waits for room: ``wait_timeout``
+        bounds the wait for room and for the job together.
+        :meth:`download_output` holds the job's receipt before it fetches anything, and each file to its digest; then the
+        one event to the receipt beside the input sent, and the receipt to the request this client sent, which the job's
+        own statement of it could differ from."""
+        output = "both" if payload else "json"
+        deadline = time.monotonic() + (600.0 if wait_timeout is None else float(wait_timeout))
+        raw_bytes, name, _ = _read_local_input(file, filename=filename)
+        upload = self.upload_file(raw_bytes, filename=name, content_type=content_type)
+        key = f"milliframe-{uuid.uuid4().hex}"
+        pause = 1.0 if poll_interval is None else float(poll_interval)
+        while True:
+            try:
+                job = self.create_job(
+                    source_uri=upload.source_uri, filename=name, content_type=content_type, model=model, media_kind="document",
+                    model_options=model_options, output=output, idempotency_key=key,
+                )  # fmt: skip
+                break
+            except RateLimitError as err:
+                # The account runs as many jobs as it may at once. A refused submission leaves nothing behind (no job, no
+                # reservation), so it goes again under the same key once one may have ended, until the check's time is up.
+                left = deadline - time.monotonic()
+                if err.code != "concurrency_limit" or left <= 0:
+                    raise
+                time.sleep(min(err.retry_after if err.retry_after is not None else pause, left, 30.0))
+                pause = min(pause * 1.5, 10.0)
+        if not job.is_terminal:
+            job = self.wait_for_job(
+                job.job_id,
+                poll_interval=1.0 if poll_interval is None else poll_interval,
+                timeout=max(deadline - time.monotonic(), 0.001),
+            )
+        if job.status != "completed":
+            raise _job_failed(job)
+        if job.custody is None:
+            raise VerificationError(
+                f"Job {job.job_id} carries no custody receipt, so nothing vouches for its answer.",
+                problems=("the job has no custody record",),
+                codes=(semantics.RECEIPT_MISSING,),
+            )
+        events_raw = self.download_output(job, artifact="events_jsonl")
+        events = _event_lines(events_raw if isinstance(events_raw, bytes) else b"", job.job_id)
+        if len(events) != 1:
+            raise MilliframeError(f"A document job answers with one event; job {job.job_id}'s events.jsonl holds {len(events)}.")
+        verification, problems = _verify_custody(job, input_bytes=raw_bytes, event=events[0])
+        if problems:
+            raise verification_error(f"Job {job.job_id}'s answer does not hold to its receipt.", problems)
+        if not verification.checked_files.get("result"):
+            raise VerificationError(
+                f"Job {job.job_id}'s receipt binds no result, so nothing vouches for its answer.",
+                problems=("custody.outputs_sha256.result is missing",),
+                codes=(semantics.RESULT_UNBOUND,),
+            )
+        _hold_request(job.custody, model, model_options, output)
+        try:
+            event = InferenceEvent.from_dict(events[0])
+        except (KeyError, TypeError, ValueError) as err:
+            raise MilliframeError(f"Job {job.job_id}'s event is not one this SDK can read.") from err
+        return Analysis(event=event, payload=self._job_payload(job, events[0]) if payload else None, job=job)
+
+    def _job_payload(self, job: BatchJob, event: Mapping[str, Any]) -> Payload | None:
+        """The one payload a held job hands on, fetched from the link the job states and held to the digest its receipt
+        binds; ``None`` where the receipt binds none. A receipt that binds one the job states no link for is refused: its
+        file cannot be had, and nothing stands in for it."""
+        outputs = (job.custody.outputs_sha256 if job.custody is not None else None) or {}
+        bound = sorted(name for name in outputs if name not in ("result", "events_jsonl", "output_media"))
+        if not bound:
+            return None
+        if len(bound) > 1:
+            raise VerificationError(
+                f"Job {job.job_id} binds {len(bound)} payloads ({', '.join(bound)}): a check hands on one.",
+                problems=tuple(f"outputs_sha256.{name} is one of several payloads bound" for name in bound),
+                codes=(semantics.PAYLOADS_AMBIGUOUS,),
+            )
+        name = bound[0]
+        artifacts = job.artifacts
+        url = ((artifacts.structured_urls or {}).get(name) or (artifacts.output_media_urls or {}).get(name)) if artifacts else None
+        if not url:
+            raise VerificationError(
+                f"Job {job.job_id} binds a payload ({name}) and states no link to it: an API from before payloads were "
+                "handed on. Nothing stands in for it.",
+                problems=(f"outputs_sha256.{name} is bound and was not handed back",),
+                codes=(semantics.PAYLOAD_MISSING,),
+            )
+        data = self.download_output(url, verify_digest=False)
+        if not isinstance(data, bytes) or not hmac.compare_digest(sha256_bytes(data), outputs[name]):
+            raise VerificationError(
+                f"The {name} job {job.job_id} handed on is not the file its receipt binds.",
+                problems=(f"{name} is not the file the job's custody record binds",),
+                codes=(semantics.OUTPUT_MISMATCH,),
+            )
+        model = (event.get("models") or {}).get("agent-payload-cdr") if isinstance(event.get("models"), Mapping) else None
+        if name == "redacted_pdf":
+            content_type, filename = "application/pdf", "redacted.pdf"
+        else:
+            reads_text = isinstance(model, Mapping) and model.get("payload") == "text"
+            content_type = "text/plain; charset=utf-8" if reads_text else "application/json"
+            filename = "sanitized" if name == "sanitized_payload" else None
+        return Payload(name=name, filename=filename, content_type=content_type, sha256=outputs[name], data=data)
 
     def _analyze_in_parts(
         self,

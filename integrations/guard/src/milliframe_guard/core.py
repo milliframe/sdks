@@ -1,43 +1,42 @@
 """Run a check on the Cloud API, on your own server or through the Milliframe CLI, and get one answer back, its custody
-record recomputed here.
+record recomputed.
 
-On your own server, and through the CLI, the answer is the event that comes back, with the file a pack hands on in
-place of its input (doc-redact's redacted PDF, agent-payload-cdr's sanitized message) where it hands one on. On the
-Cloud API a check is a job: the file is uploaded once, the job is submitted with an idempotency key, waited for, and
-its ``events.jsonl`` and the file it hands on are downloaded and held to the job's receipt. Wherever it ran, the guard
-recomputes the custody digest, the digests of the bytes it sent, of the answer's result and of the file handed on,
-and holds the record to the request it sent (its pack, its options, the output asked for), before it returns anything.
-It raises :class:`UnverifiedAnswerError` when one differs.
+Each check is the SDK's own (``Client.audit_pdf``, ``audit_office``, ``sanitize_payload``, ``redact_pdf``): on your own
+server, and through the CLI, the answer is the event that comes back, with the file a pack hands on in place of its
+input (doc-redact's redacted PDF, agent-payload-cdr's sanitized message) where it hands one on. On the Cloud API a check
+is a job: the file is uploaded once, the job is submitted with an idempotency key, waited for, and its ``events.jsonl``
+and the file it hands on are downloaded and held to the job's receipt. Wherever it ran, the custody digest, the digests
+of the bytes sent, of the answer's result and of the file handed on are recomputed, and the record is held to the
+request that was sent (its pack, its options, the output asked for), before anything is returned. The guard reads the
+pack's own words into its results and raises :class:`UnverifiedAnswerError` where the SDK found a record that does not
+hold.
 """
 
 from __future__ import annotations
 
 import hmac
-import json
+import math
 import mimetypes
 import os
 import re
 import stat
 import threading
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence, Union
+from typing import Any, Callable, Iterable, Mapping, Sequence, Union
 
+import milliframe
 from milliframe import (
     BASE_URL,
+    Analysis,
     BatchJob,
     Client,
     CustodyReceipt,
-    CustodyVerification,
     InferenceEvent,
     MilliframeError,
-    Payload,
     SubprocessMfBackend,
     VerificationError,
-    compute_params_sha256,
     sha256_bytes,
-    verify_custody_digest,
 )
 
 from .config import client_from_env
@@ -123,56 +122,6 @@ class _Answer:
     delivered: bytes | None
 
 
-def _checked(verification: CustodyVerification, *held: str) -> tuple[str, ...]:
-    """What was recomputed and found equal: the receipt, then each name it holds (``input``, ``result``, a payload's
-    name, ``events_jsonl``, ``request``), and whatever else ``held`` names."""
-    names = {name.split(":", 1)[-1] for name, matched in verification.checked_files.items() if matched}
-    return ("receipt",) + tuple(sorted(names | set(held)))
-
-
-def _require(verification: CustodyVerification) -> None:
-    if not verification.ok:
-        raise UnverifiedAnswerError(
-            "The answer's custody record does not hold, so nothing from it is used: " + "; ".join(verification.problems[:3]),
-            verification.problems,
-        )
-    if not verification.checked_files.get("result"):
-        raise UnverifiedAnswerError("The custody record does not bind the answer's result, so the answer cannot be vouched for.")
-
-
-def _hold_request(receipt: CustodyReceipt, model: str, model_options: Mapping[str, Any] | None, output: str) -> None:
-    """Hold the record to the request this guard sent: its one pack, the options as sent, the output asked for and mode
-    ``enforce``, bound as the engine binds them (doc-redact's terms by their number, never their text).
-
-    Every other digest of an answer vouches for what the server ran. This one says it ran what was asked: a server
-    that never got the options (a proxy that dropped them, say) hands back a document made without them, and a
-    redaction without its terms still has every other digest right.
-    """
-    try:
-        wanted = compute_params_sha256([model], model_options=model_options, output=output, mode="enforce")
-    except (TypeError, ValueError, OverflowError) as err:
-        raise UnverifiedAnswerError(f"The request this guard sent has no canonical form ({err}), so no answer to it can be held to it.") from None
-    if not hmac.compare_digest(wanted, receipt.params_sha256):
-        raise UnverifiedAnswerError(
-            f"The custody record binds another request than the one sent ({model}, its options, output {output}). "
-            "What ran is not what was asked, so nothing from the answer is used.",
-            ("params_sha256 is not the hash of the request that was sent",),
-        )
-
-
-def _one_event(raw: bytes) -> InferenceEvent:
-    try:
-        lines = [line for line in raw.decode("utf-8").splitlines() if line.strip()]
-    except UnicodeDecodeError as err:
-        raise GuardError("The job's events.jsonl is not UTF-8.") from err
-    if len(lines) != 1:
-        raise GuardError(f"A document job answers with one event; its events.jsonl holds {len(lines)}.")
-    try:
-        return InferenceEvent.from_dict(json.loads(lines[0]))
-    except (KeyError, TypeError, ValueError) as err:
-        raise GuardError("The job's event is not one this client can read.") from err
-
-
 def _findings(event: InferenceEvent, model: str) -> tuple[Finding, ...]:
     return tuple(Finding.from_reason(reason) for reason in event.reason_codes if reason.model_id in (None, model))
 
@@ -218,8 +167,10 @@ class Guard:
     Milliframe CLI on this machine. :meth:`from_env` builds it from ``MILLIFRAME_UNIX_SOCKET``,
     ``MILLIFRAME_SERVER_URL``, ``MILLIFRAME_CLI`` or ``MILLIFRAME_API_KEY``.
 
-    One guard runs one Cloud job at a time (the free Sandbox runs one at once); a self-hosted server and the CLI take
-    calls as they come.
+    On the Cloud API one guard runs at most ``max_concurrency`` jobs at once (default 4), from as many threads; more
+    wait for one to end. Where the account runs fewer at once (the free Sandbox runs one), the API answers ``429
+    concurrency_limit`` and a check waits for room, within ``wait_timeout``. ``max_concurrency=1`` runs them one at a
+    time. A self-hosted server and the CLI take calls as they come.
     """
 
     def __init__(
@@ -229,6 +180,7 @@ class Guard:
         wait_timeout: float = 300.0,
         poll_interval: float = 1.0,
         max_bytes: int = DEFAULT_MAX_BYTES,
+        max_concurrency: int = 4,
     ) -> None:
         if not isinstance(client, Client):
             raise TypeError("client must be a milliframe.Client.")
@@ -239,11 +191,15 @@ class Guard:
             )
         if wait_timeout <= 0 or poll_interval <= 0 or max_bytes < 1:
             raise ValueError("wait_timeout, poll_interval and max_bytes must be positive.")
+        if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency < 1:
+            raise ValueError("max_concurrency is a whole number of Cloud jobs from 1.")
         self.client = client
         self.wait_timeout = float(wait_timeout)
         self.poll_interval = float(poll_interval)
         self.max_bytes = int(max_bytes)
-        self._cloud_lock = threading.Lock()
+        self.max_concurrency = max_concurrency
+        #: As many Cloud jobs as may run at once: each check on the Cloud holds one slot while it runs.
+        self._cloud_slots = threading.BoundedSemaphore(max_concurrency)
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None, **options: Any) -> Guard:
@@ -634,6 +590,10 @@ class Guard:
     def _region(region: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(region, Mapping):
             raise TypeError('A region is {"page": N, "bbox_pt": [x0, y0, x1, y1]}.')
+        unknown = sorted(str(member) for member in region if member not in ("page", "bbox_pt", "exemption"))
+        if unknown:
+            # Nothing dropped in silence: a misspelt exemption would redact under none.
+            raise ValueError(f"A region takes page, bbox_pt and exemption, and no {', '.join(unknown)}.")
         page = region.get("page")
         box = region.get("bbox_pt")
         if not isinstance(page, int) or isinstance(page, bool) or page < 1:
@@ -641,7 +601,7 @@ class Guard:
         if (
             not isinstance(box, (list, tuple))
             or len(box) != 4
-            or not all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in box)
+            or not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) for value in box)
         ):
             raise ValueError("A region's bbox_pt is four numbers: x0, y0, x1, y1 in the page's own units.")
         out: dict[str, Any] = {"page": page, "bbox_pt": [float(value) for value in box]}
@@ -659,149 +619,50 @@ class Guard:
         options: Mapping[str, Any] | None,
         output: str,
     ) -> _Answer:
-        model_options = {model: dict(options)} if options else None
-        if self.client.runtime == "cloud":
-            with self._cloud_lock:
-                return self._run_cloud(model, data, filename=filename, content_type=content_type, model_options=model_options, output=output)
-        return self._run_here(model, data, filename=filename, content_type=content_type, model_options=model_options, output=output)
-
-    def _run_here(
-        self,
-        model: str,
-        data: bytes,
-        *,
-        filename: str,
-        content_type: str,
-        model_options: Mapping[str, Any] | None,
-        output: str,
-    ) -> _Answer:
-        """On your own server or through the CLI: the event comes back at once. A pack that hands a file on is asked
-        for it (``payload=True``).
-
-        Before ``analyze`` returns, the SDK has held the event to its custody record (its digest, the input sent, the
-        answer's result and the file handed back), and on your own server the request sent as well (``params_sha256``,
-        with the output the answer's form binds). None of that is done again here. What the SDK cannot hold is the
-        request the CLI was given: it reads its options on its standard input and states them nowhere else, so the
-        record is held to it below.
-        """
-        handed: Payload | None = None
-        try:
-            if output == "json":
-                event = self.client.analyze(
-                    data,
-                    filename=filename,
-                    content_type=content_type,
-                    model=model,
-                    model_options=model_options,
-                )
-            else:
-                analysis = self.client.analyze(
-                    data,
-                    filename=filename,
-                    content_type=content_type,
-                    model=model,
-                    model_options=model_options,
-                    payload=True,
-                )
-                event, handed = analysis.event, analysis.payload
-        except VerificationError as err:
-            raise UnverifiedAnswerError(
-                f"The answer does not hold to its custody record, so nothing from it is used: {err}", err.problems
-            ) from None
-        if not isinstance(event, InferenceEvent):
-            raise GuardError("The server answered with no event.")
-        if event.custody is None:
-            # The SDK passes an answer that asked for no file and carries no record, held to what it says alone; this
-            # guard vouches for nothing without one.
-            raise UnverifiedAnswerError("The answer carries no custody record, so it cannot be vouched for.")
-        name = PAYLOAD_OUTPUTS.get(model)
-        if handed is not None and handed.name != name:
-            raise UnverifiedAnswerError(f"{model} hands on {name}, and the answer handed back {handed.name}.")
-        if self.where == "local_cli":
-            _hold_request(event.custody, model, model_options, output)
-        held = {"input", "result", "request"} | ({handed.name} if handed is not None else set())
-        return _Answer(
-            event=event,
-            receipt=event.custody,
-            job=None,
-            checked=("receipt",) + tuple(sorted(held)),
-            delivered=handed.data if handed is not None else None,
-        )
-
-    def _run_cloud(
-        self,
-        model: str,
-        data: bytes,
-        *,
-        filename: str,
-        content_type: str,
-        model_options: Mapping[str, Any] | None,
-        output: str,
-    ) -> _Answer:
+        """One check, run by the SDK's own check for its pack, which holds the answer to its custody record and to the
+        request it sent on every runtime before it returns: nothing is held again here. On the Cloud API the check holds
+        one of the guard's ``max_concurrency`` slots while it runs."""
+        asked = dict(options or {})
         client = self.client
-        # Uploaded once; the job goes in with a key of its own, so a retry of the submission cannot run it twice.
-        upload = client.upload_file(data, filename=filename, content_type=content_type)
-        job = client.create_job(
-            source_uri=upload.source_uri,
-            filename=filename,
-            content_type=content_type,
-            model=model,
-            media_kind="document",
-            model_options=model_options,
-            output=output,
-            idempotency_key=f"guard-{uuid.uuid4().hex}",
-        )
-        if not job.is_terminal:
-            job = client.wait_for_job(job.job_id, poll_interval=self.poll_interval, timeout=self.wait_timeout)
-        if job.status != "completed":
-            error = job.error
-            code = error.code if error is not None else job.status
-            message = error.message if error is not None else "it gave no answer"
-            raise JobFailedError(
-                f"The Cloud job {job.job_id} ended {job.status} ({code}): {message}",
-                job_id=job.job_id,
-                code=code,
-                retryable=bool(error is not None and error.retryable),
-            )
-        if job.custody is None:
-            raise UnverifiedAnswerError("The job carries no custody record, so its answer cannot be vouched for.")
+        wait: dict[str, Any] = {"wait_timeout": self.wait_timeout, "poll_interval": self.poll_interval} if self.where == "cloud" else {}
+        runs: dict[str, Callable[[], Analysis]] = {
+            DOC_FORENSICS: lambda: client.audit_pdf(data, filename=filename, evidence_text=bool(asked.get("evidence_text", False)), **wait),
+            OFFICE_FORENSICS: lambda: client.audit_office(data, filename=filename, content_type=content_type, **wait),
+            AGENT_PAYLOAD_CDR: lambda: client.sanitize_payload(
+                data, as_text=asked.get("input") == "text", image_hosts=asked.get("image_hosts"), plain=asked.get("plain"),
+                tool_pin=asked.get("tool_pin"), **wait,
+            ),  # fmt: skip
+            DOC_REDACT: lambda: client.redact_pdf(
+                data, filename=filename, rules=asked.get("rules"), terms=asked.get("deny_terms"), regions=asked.get("regions"),
+                exemption=asked.get("exemption"), fill=asked.get("fill"), allow_undecodable_text=asked.get("allow_undecodable_text"), **wait,
+            ),  # fmt: skip
+        }
         try:
-            events = client.download_output(job, artifact="events_jsonl")
+            if self.where == "cloud":
+                with self._cloud_slots:
+                    analysis = runs[model]()
+            else:
+                analysis = runs[model]()
+        except milliframe.JobFailedError as err:
+            raise JobFailedError(str(err), job_id=err.job_id, code=err.code or "failed", retryable=err.retryable) from None
         except VerificationError as err:
-            raise UnverifiedAnswerError("The job's events.jsonl is not the one its receipt binds, so nothing from it is used.", err.problems) from None
-        if not isinstance(events, bytes):
-            raise GuardError("The job's events.jsonl did not come back as bytes.")
-        event = _one_event(events)
-        delivered = self._cloud_payload(job, PAYLOAD_OUTPUTS.get(model))
-        # download_output held the job's receipt before it fetched anything (its digest, and the request the job
-        # states), then events.jsonl to its digest; _cloud_payload held the file to its own. Neither is hashed again.
-        # What no call has held yet is held here: the bytes this guard sent, the event the job answered with, and the
-        # job judged beside that event (an output bound under the input's own digest passes only a clean pass-through,
-        # an ok verdict). The receipt's own checks run again with it, at the cost of hashing the receipt alone.
-        verification = verify_custody_digest(job, input_bytes=data, event=event)
-        _require(verification)
-        # And to the request this guard sent, which the job's own statement of it could differ from.
-        _hold_request(job.custody, model, model_options, output)
-        held = ["request", "events_jsonl"] + ([PAYLOAD_OUTPUTS[model]] if delivered is not None else [])
-        return _Answer(event=event, receipt=job.custody, job=job, checked=_checked(verification, *held), delivered=delivered)
-
-    def _cloud_payload(self, job: BatchJob, name: str | None) -> bytes | None:
-        """The payload a hybrid pack hands on, where the job's artifacts name it; held to its custody digest."""
-        if name is None or job.artifacts is None or job.custody is None:
-            return None
-        expected = (job.custody.outputs_sha256 or {}).get(name)
-        if expected is None:
-            return None
-        artifacts = job.artifacts
-        url = (artifacts.output_media_urls or {}).get(name) or (artifacts.structured_urls or {}).get(name)
-        if url is None and artifacts.output_media_url and job.custody.output_sha256 == expected:
-            url = artifacts.output_media_url
-        if url is None:
-            return None
-        raw = self.client.download_output(url, verify_digest=False)
-        if not isinstance(raw, bytes) or not hmac.compare_digest(sha256_bytes(raw), expected):
-            raise UnverifiedAnswerError(f"The {name} the server handed back does not match its custody digest.")
-        return raw
+            raise UnverifiedAnswerError(f"The answer does not hold to its custody record, so nothing from it is used: {err}", err.problems) from None
+        name = PAYLOAD_OUTPUTS.get(model)
+        if analysis.payload is not None and analysis.payload.name != name:
+            raise UnverifiedAnswerError(f"{model} hands on {name}, and the answer handed back {analysis.payload.name}.")
+        receipt = analysis.job.custody if analysis.job is not None else analysis.event.custody
+        if receipt is None:  # pragma: no cover - the SDK's checks refuse an answer with no record
+            raise UnverifiedAnswerError("The answer carries no custody record, so it cannot be vouched for.")
+        held = {"input", "request", "result"} | ({"events_jsonl"} if analysis.job is not None else set())
+        if analysis.payload is not None:
+            held.add(analysis.payload.name)
+        return _Answer(
+            event=analysis.event,
+            receipt=receipt,
+            job=analysis.job,
+            checked=("receipt",) + tuple(sorted(held)),
+            delivered=analysis.payload.data if analysis.payload is not None else None,
+        )
 
     # --- answers ---------------------------------------------------------------------------------------------
 

@@ -122,7 +122,8 @@ class LocalNanoBackend:
     :class:`SubprocessMfBackend` is the one Milliframe ships: the Milliframe CLI on this machine. Subclass this to run
     files through a runtime of your own (a test double, say): implement :meth:`analyze`, and :meth:`analyze_payload`
     where it hands a payload back. The client holds every event a backend returns to what it says and, where it
-    carries a receipt, to that receipt and the input.
+    carries a receipt, to that receipt and the input. ``models`` are the packs a call names, in order: empty where it
+    names none, and the runtime then runs every pack it is given, as the CLI and a server do. No pack is chosen for it.
     """
 
     def status(self) -> Status:

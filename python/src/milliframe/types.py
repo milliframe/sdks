@@ -55,12 +55,13 @@ def normalize_models(
     model: str | None = None,
     models: Sequence[str] | None = None,
     model_versions: Mapping[str, str] | None = None,
-    default_model: str | None = None,
 ) -> tuple[list[str], dict[str, str] | None]:
     """Normalize ``model`` / ``models`` and inline ``model@version`` pins.
 
-    Supports both single-model shorthand (``model="pii-video@2027.01"``) and
-    stacked models (``models=["pii-video", "pii-audio"]``).
+    Supports both single-model shorthand (``model="doc-forensics@2026.12"``) and stacked models
+    (``models=["pii-video", "pii-audio"]``). No pack is chosen for a call that names none: that is a
+    :class:`ValidationError` here, and a runtime that runs the packs it mounts (a self-hosted server, the Milliframe CLI)
+    is asked with no list at all.
     """
     if model is not None and models is not None:
         raise ValidationError(
@@ -76,10 +77,12 @@ def normalize_models(
         raw_list = list(models)
     elif model is not None:
         raw_list = [model]
-    elif default_model is not None:
-        raw_list = [default_model]
     else:
-        raise ValidationError("At least one model must be specified.", code="invalid_request")
+        raise ValidationError(
+            'Name the pack to run: model="doc-forensics", say, or models=[...] for several. No pack is chosen for a call '
+            "that names none.",
+            code="invalid_request",
+        )
 
     if not 1 <= len(raw_list) <= 32:
         raise ValidationError("models must contain between 1 and 32 model IDs.", code="invalid_request")
@@ -417,13 +420,17 @@ class Payload:
 
 @dataclass(frozen=True)
 class Analysis:
-    """A self-hosted server's answer when asked for the payload as well (``analyze(..., payload=True)``): the event, and
-    the payload a pack handed on in place of the input, held to the event's custody record. ``payload`` is ``None``
-    exactly when the event binds none: a pack that answers in JSON alone, or a run that handed nothing on.
+    """An answer held to its custody record: the event, and the payload a pack handed on in place of the input, held to
+    the event's record. ``analyze(..., payload=True)`` gives one (a self-hosted server, the Milliframe CLI), and so does
+    each check (:meth:`Client.audit_pdf`, :meth:`Client.redact_pdf`, ...) on every runtime. ``payload`` is ``None``
+    exactly when the event binds none: a pack that hands nothing on, or a run that handed nothing on (agent-payload-cdr
+    passes a clean input as it came, and hands on nothing it blocks).
     """
 
     event: InferenceEvent
     payload: Payload | None = None
+    #: The Cloud job that ran it, where a check ran on the Cloud API (its receipt is the event's record).
+    job: BatchJob | None = None
 
 
 @dataclass(frozen=True)

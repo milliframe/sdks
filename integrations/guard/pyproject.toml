@@ -24,9 +24,9 @@ classifiers = [
 	"Topic :: Security",
 	"Typing :: Typed",
 ]
-# analyze(payload=True), VerificationError and Client.local_backend arrive in milliframe 0.2.0; 0.3.0 takes away
-# quotes, which the guard never used.
-dependencies = ["milliframe>=0.2.0,<0.4"]
+# The checks the guard runs (Client.audit_pdf, audit_office, sanitize_payload, redact_pdf), Client.from_env and
+# JobFailedError arrive in milliframe 0.3.0.
+dependencies = ["milliframe>=0.3.0,<0.4"]
 
 [project.optional-dependencies]
 openai-agents = ["openai-agents>=0.3"]

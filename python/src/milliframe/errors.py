@@ -140,6 +140,26 @@ class LocalRuntimeError(MilliframeError):
     """Raised when a local runtime is not configured or not found (the Milliframe CLI), or a local run fails."""
 
 
+class JobFailedError(ApiError):
+    """Raised when a Cloud job ended without an answer: ``failed`` (its ``error`` says why, and whether running it again
+    may help) or ``expired``. :attr:`job_id` names the job, ``code`` is its error's code (or its status where it states
+    none), :attr:`retryable` its error's own word, and ``body`` the job as it was read. An :class:`ApiError`, as the
+    job's refusal is the API's."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        job_id: str,
+        code: str | None = None,
+        retryable: bool = False,
+        body: Any = None,
+    ) -> None:
+        super().__init__(message, code=code, body=body)
+        self.job_id = job_id
+        self.retryable = bool(retryable)
+
+
 class JobTimeoutError(MilliframeError):
     """Raised when polling a batch job exceeds the caller's timeout."""
 

@@ -22,6 +22,9 @@ written by hand. Every event here holds floats written as `1.0` inside its deter
 | `doc-forensics.answer.multipart`, `doc-forensics.answer.json` | the same for doc-forensics, which hands nothing on: the event alone, in parts and in JSON |
 | `doc-redact-terms.answer.multipart`, `doc-redact-terms.answer.json` | doc-redact asked to cut out four terms in four scripts, a box written in whole numbers and two rules, in parts and in JSON. The terms reached the server in the header as the SDKs send them; no answer holds one, and the receipt binds their number |
 | `doc-redact-unnamed.answer.multipart` | the same options with no model named, to a server that mounts doc-redact and then doc-forensics: the event lists the two packs by name, and its receipt binds them in the order they ran |
+| `agent-payload-cdr.disarm-payload.json` | the agent-payload-cdr bundle's wasm32 build (`Mounted.disarm()`, mounted as a page mounts it) over `tool-result-hidden-text.json`, asked `{"model_options": {"agent-payload-cdr": {"input": "payload"}}, "models": ["agent-payload-cdr"]}`: one line, the event (`delivery_mode: browser_wasm`) and the sanitized message |
+| `tool-pin.listing.json`, `tool-pin.json` | a tool listing, and the pin that bundle's `tool_pin()` wrote of it |
+| `weights-getcwd.report.json` | the last answer that bundle's weight gate (`Window.audit()`) gave once it held a 67-byte pickle that imports `getcwd` and calls it: the report, sealed by its own `result_sha256` (the pickle is not kept here: a public repository holds no pickle) |
 
 The packs are development bundles signed with the engine's public selftest key, the receipts are unsigned
 (`signer_kind: none`), and the engine named itself `milliframe-engine 0.1.0` (`MF_ENGINE_BUNDLE`). In
@@ -29,5 +32,6 @@ The packs are development bundles signed with the engine's public selftest key, 
 binds an address, so every digest is the engine's own.
 
 The answers came from a development `mf-server` on a Unix socket, with the same selftest packs, no receipt key and the
-same `MF_ENGINE_BUNDLE`. `.gitattributes` keeps every file here as it was written, since an answer in parts holds both
+same `MF_ENGINE_BUNDLE`. The wasm32 answers came from the development builds of the bundles (`make wasm`), loaded in
+Node.js with the same selftest packs; their events name the `.wasm` file's own SHA-256. `.gitattributes` keeps every file here as it was written, since an answer in parts holds both
 kinds of line end.

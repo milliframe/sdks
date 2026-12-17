@@ -472,18 +472,20 @@ class RedactTest(_Each, unittest.TestCase):
             self.assertTrue(wants_parts(redact.headers.get("accept")))
             self.assertFalse(wants_parts(audit.headers.get("accept")))
 
-    def test_a_cloud_job_that_lists_no_file(self) -> None:
+    def test_a_cloud_job_that_lists_no_file_is_refused(self) -> None:
+        """A job whose receipt binds the redacted PDF and lists no link to it (an API from before files were handed on)
+        is refused, as a server from before parts is: nothing stands in for the file."""
         with FakeMilliframe("cloud", deliver_payloads=False) as fake:
             fake.script("doc-redact", lambda data, options: redaction(b"%PDF-1.7 redacted", self.AREAS))
-            result = fake.guard().redact_pdf(PDF)
-            self.assertEqual((result.verdict, result.delivered, result.pdf), ("redacted", False, None))
-            self.assertEqual(result.pdf_sha256, sha256_bytes(b"%PDF-1.7 redacted"))
-            self.assertIn("did not hand back the redacted file", result.summary())
-            self.assertNotIn("redacted_pdf", result.custody.checked)
+            with self.assertRaisesRegex(UnverifiedAnswerError, "states no link to it") as caught:
+                fake.guard().redact_pdf(PDF)
+            self.assertIn("outputs_sha256.redacted_pdf is bound and was not handed back", caught.exception.problems)
             with tempfile.TemporaryDirectory() as folder:
-                with self.assertRaises(NotWrittenError):
+                with self.assertRaises(UnverifiedAnswerError):
                     fake.guard().redact_pdf_to(PDF, Path(folder) / "out.pdf")
                 self.assertEqual(list(Path(folder).iterdir()), [])
+            # What binds no file is answered as before.
+            self.assertTrue(fake.guard().audit_pdf(PDF).ok)
 
     def test_a_handed_back_file_that_does_not_match_is_refused(self) -> None:
         class Swapping(FakeMilliframe):
@@ -540,6 +542,10 @@ class RedactTest(_Each, unittest.TestCase):
                 guard.redact_pdf(PDF, regions=[{"page": 0, "bbox_pt": [0, 0, 1, 1]}])
             with self.assertRaises(ValueError):
                 guard.redact_pdf(PDF, regions=[{"page": 1, "bbox_pt": [0, 0, 1]}])
+            with self.assertRaises(ValueError):
+                guard.redact_pdf(PDF, regions=[{"page": 1, "bbox_pt": [0, 0, float("inf"), 1]}])
+            with self.assertRaisesRegex(ValueError, "no exemptoin"):
+                guard.redact_pdf(PDF, regions=[{"page": 1, "bbox_pt": [0, 0, 1, 1], "exemptoin": "(b)(6)"}])
             with self.assertRaises(TypeError):
                 guard.redact_pdf(PDF, terms="one string")  # type: ignore[arg-type]
             with self.assertRaises(InputRefusedError):
@@ -582,24 +588,29 @@ class RedactTest(_Each, unittest.TestCase):
 
 class CustodyTest(_Each, unittest.TestCase):
     def test_each_digest_is_held_once(self) -> None:
-        """From your own server or the CLI, the SDK has held the answer to its record before analyze() returns, and the
-        guard does not hold it again. On the Cloud, download_output holds the receipt and events.jsonl and the guard
-        the file it fetched: its one call of its own holds what is left (the input sent, the event) and hashes no
-        output again. Every tampered digest is refused all the same (the tests below)."""
-        real = guard_core.verify_custody_digest
+        """The SDK's checks hold every answer before they return, and the guard holds nothing again. From your own server
+        or the CLI the answer is held once, with the input and the file handed back. On the Cloud, download_output holds
+        the receipt and events.jsonl and the check the file it fetched; its one call of its own holds what is left (the
+        input sent, the event) and hashes no output again. Every tampered digest is refused all the same (below)."""
+        import milliframe._custody as sdk_custody
+        import milliframe.client as sdk_client
+
         for mode, fake in self.each():
             fake.script("doc-redact", lambda data, options: redaction(b"%PDF-1.7 redacted", RedactTest.AREAS))
-            calls: list[dict[str, Any]] = []
+            calls: list[list[str]] = []
+            real = sdk_client._verify_custody
 
             def counting(document: Any, **held: Any) -> Any:
-                calls.append(held)
+                calls.append(sorted(name for name, value in held.items() if value is not None))
                 return real(document, **held)
 
-            with patch.object(guard_core, "verify_custody_digest", counting):
+            with patch.object(sdk_client, "_verify_custody", counting), patch.object(sdk_custody, "_verify_custody", counting):
                 result = fake.guard().redact_pdf(PDF)
             self.assertEqual(result.pdf, b"%PDF-1.7 redacted", mode)
             self.assertEqual(list(result.custody.checked), ["receipt"] + sorted({"input", "request", "result", "redacted_pdf"} | ({"events_jsonl"} if mode == "cloud" else set())), mode)
-            self.assertEqual([sorted(held) for held in calls], [["event", "input_bytes"]] if mode == "cloud" else [], mode)
+            # The Cloud: the receipt alone before the download, then the input and the event; elsewhere one call holds the
+            # event with the input and the file handed back.
+            self.assertEqual(calls, [[], ["event", "input_bytes"]] if mode == "cloud" else [["input_bytes", "outputs"]], mode)
 
     def test_an_answer_whose_record_does_not_hold_is_refused(self) -> None:
         tampers = {
@@ -775,45 +786,60 @@ class CloudTest(unittest.TestCase):
             self.assertEqual(len(reads), 4)
             submitted = _analyze_requests(fake)
             self.assertEqual(len(submitted), 1)
-            self.assertTrue(submitted[0].headers["idempotency-key"].startswith("guard-"))
+            self.assertRegex(submitted[0].headers["idempotency-key"], r"^milliframe-[0-9a-f]{32}$")
             put = [seen for seen in fake.requests if seen.method == "PUT"][0]
             self.assertFalse(put.authorization)  # the key never goes to the storage link
             self.assertEqual(put.body, PDF)
             body = json.loads(submitted[0].body)
             self.assertEqual((body["models"], body["media_kind"], body["output"]), (["doc-forensics"], "document", "json"))
 
-    def test_one_cloud_job_at_a_time(self) -> None:
-        with FakeMilliframe("cloud", polls_before_done=2) as fake:
-            guard = fake.guard()
-            running = []
-            seen_together = []
-            lock = threading.Lock()
-            original = guard.client.create_job
+    def test_cloud_jobs_run_side_by_side_up_to_max_concurrency(self) -> None:
+        """Checks from many threads run that many Cloud jobs at once, up to max_concurrency and never more: each job's
+        submission waits here until as many as the limit are submitting together, which only checks that run side by side
+        can do (one at a time, the barrier would never fill and break after its timeout)."""
+        for limit, threads in ((3, 6), (1, 3)):
+            with FakeMilliframe("cloud", polls_before_done=1) as fake:
+                guard = fake.guard(max_concurrency=limit)
+                self.assertEqual(guard.max_concurrency, limit)
+                barrier = threading.Barrier(limit, timeout=10)
+                lock = threading.Lock()
+                state = {"running": 0, "peak": 0}
+                failures: list[BaseException] = []
+                original = guard.client.create_job
 
-            def create_job(**kwargs: Any) -> Any:
-                with lock:
-                    running.append(1)
-                    seen_together.append(len(running))
-                try:
-                    return original(**kwargs)
-                finally:
-                    pass
+                def create_job(**kwargs: Any) -> Any:
+                    with lock:
+                        state["running"] += 1
+                        state["peak"] = max(state["peak"], state["running"])
+                    try:
+                        barrier.wait()
+                        return original(**kwargs)
+                    finally:
+                        with lock:
+                            state["running"] -= 1
 
-            def finished(*args: Any, **kwargs: Any) -> Any:
-                result = Guard._run_cloud(guard, *args, **kwargs)
-                with lock:
-                    running.pop()
-                return result
+                def check() -> None:
+                    try:
+                        self.assertTrue(guard.audit_pdf(PDF).ok)
+                    except BaseException as err:  # noqa: BLE001 - reported below, from the main thread
+                        failures.append(err)
 
-            guard.client.create_job = create_job  # type: ignore[method-assign]
-            guard._run_cloud = finished  # type: ignore[method-assign]
-            threads = [threading.Thread(target=guard.audit_pdf, args=(PDF,)) for _ in range(4)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(10)
-            self.assertEqual(len(seen_together), 4)
-            self.assertEqual(max(seen_together), 1)
+                guard.client.create_job = create_job  # type: ignore[method-assign]
+                running = [threading.Thread(target=check) for _ in range(threads)]
+                for thread in running:
+                    thread.start()
+                for thread in running:
+                    thread.join(30)
+                self.assertEqual(failures, [], limit)
+                self.assertEqual(state["peak"], limit, "as many as the limit ran together, and never more")
+                self.assertEqual(len(_analyze_requests(fake)), threads)
+
+    def test_max_concurrency_is_a_whole_number_from_one(self) -> None:
+        client = Client(api_key="k")
+        self.assertEqual(Guard(client).max_concurrency, 4)
+        for wrong in (0, -1, True, 1.5, "2"):
+            with self.assertRaises(ValueError, msg=repr(wrong)):
+                Guard(client, max_concurrency=wrong)  # type: ignore[arg-type]
 
 
 class CliTest(unittest.TestCase):
