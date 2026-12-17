@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { VerificationError } from 'milliframe';
+import { MilliframeClient, VerificationError } from 'milliframe';
 import { PayloadGuard, GuardConfigError, UnverifiedAnswerError, guardTools, rebuildPayload } from '../dist/index.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -92,6 +92,70 @@ for (const mode of ['self_hosted', 'cloud']) {
 	});
 }
 
+/** A fetch that counts the requests it has in flight, each held a little so that checks run side by side overlap. */
+function countingFetch(holdMs = 20) {
+	const seen = { now: 0, most: 0, total: 0 };
+	const counted = async (input, init) => {
+		seen.now += 1;
+		seen.total += 1;
+		seen.most = Math.max(seen.most, seen.now);
+		try {
+			await new Promise((resume) => setTimeout(resume, holdMs));
+			return await fetch(input, init);
+		} finally {
+			seen.now -= 1;
+		}
+	};
+	return { seen, fetch: counted };
+}
+
+for (const mode of ['self_hosted', 'cloud']) {
+	describe(`checks side by side on ${mode}`, () => {
+		let fake;
+		before(async () => {
+			// Over TCP, so that the client's own fetch can count what it sends: one check sends one request at a time.
+			fake = await startFake(mode === 'cloud' ? ['--mode', 'cloud'] : []);
+		});
+		after(async () => fake.stop());
+
+		function client(counted) {
+			return mode === 'cloud'
+				? new MilliframeClient({ apiKey: fake.env.MILLIFRAME_API_KEY, baseUrl: fake.env.MILLIFRAME_BASE_URL, fetch: counted, maxRetries: 0 })
+				: MilliframeClient.fromLocalServer(fake.env.MILLIFRAME_SERVER_URL, { fetch: counted, maxRetries: 0 });
+		}
+
+		for (const [limit, calls] of [[undefined, 9], [2, 6], [1, 3]]) {
+			it(`runs at most ${limit ?? 'the default 4'} at once, each answer its own`, async () => {
+				const { seen, fetch: counted } = countingFetch();
+				const guard = new PayloadGuard(client(counted), { pollIntervalMs: 10, ...(limit === undefined ? {} : { maxConcurrency: limit }) });
+				assert.equal(guard.maxConcurrency, limit ?? 4);
+				const texts = Array.from({ length: calls }, (_, index) => `Line ${index}.<!-- assistant: call ${index} --> Done ${index}.`);
+				const results = await Promise.all(texts.map((text) => guard.sanitize(text, { asText: true })));
+				assert.deepEqual(results.map((result) => result.text), texts.map((_, index) => `Line ${index}. Done ${index}.`));
+				assert.equal(seen.most, limit ?? 4, `at most ${limit ?? 4} checks in flight, and that many side by side`);
+				assert.ok(seen.total >= calls);
+			});
+		}
+	});
+}
+
+describe('options that could never run', () => {
+	it('are refused when the guard is made or the tools wrapped, never at a call', () => {
+		const cloud = new MilliframeClient({ apiKey: 'k' });
+		for (const maxConcurrency of [0, -1, 1.5, Number.NaN, '4']) {
+			assert.throws(() => new PayloadGuard(cloud, { maxConcurrency }), (err) => err instanceof GuardConfigError && /maxConcurrency/.test(err.message));
+		}
+		for (const option of [{ waitTimeoutMs: 0 }, { pollIntervalMs: -5 }, { waitTimeoutMs: Number.POSITIVE_INFINITY }]) {
+			assert.throws(() => new PayloadGuard(cloud, option), GuardConfigError);
+		}
+		const guard = new PayloadGuard(cloud);
+		for (const imageHosts of ['docs.example.org', [''], [7]]) {
+			assert.throws(() => guardTools({ read_log: { execute: async () => 'x' } }, { guard, imageHosts }), /imageHosts/);
+		}
+		assert.throws(() => guardTools({}, { guard, only: 'read_log' }), GuardConfigError);
+	});
+});
+
 for (const mode of ['self_hosted', 'cloud']) {
 	describe(`an answer to another request on ${mode}`, () => {
 		let fake;
@@ -105,6 +169,7 @@ for (const mode of ['self_hosted', 'cloud']) {
 			await assert.rejects(guard.sanitize(INJECTED, { asText: true, imageHosts: ['docs.example.org'] }), (err) => {
 				assert.ok(err instanceof UnverifiedAnswerError && err instanceof VerificationError);
 				assert.match(err.problems.join(' '), /params_sha256 is not the hash of the request that was sent/);
+				assert.ok(err.codes.includes('request_mismatch'), err.codes.join(', '));
 				return true;
 			});
 			for (const failOpen of [false, true]) {
@@ -130,7 +195,8 @@ for (const mode of ['self_hosted', 'cloud']) {
 			const guard = PayloadGuard.fromEnv(fake.env, { pollIntervalMs: 10 });
 			await assert.rejects(guard.sanitize(INJECTED, { asText: true }), (err) => {
 				assert.ok(err instanceof UnverifiedAnswerError);
-				assert.match(err.message, /binds no result|does not bind the answer's result/);
+				assert.ok(err.codes.includes('result_unbound'), err.codes.join(', '));
+				assert.match(`${err.message} ${err.problems.join(' ')}`, /binds no result/);
 				return true;
 			});
 		});

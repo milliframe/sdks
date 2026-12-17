@@ -73,7 +73,7 @@ function fakeCloud(how = {}) {
 	async function fetchImpl(input, init = {}) {
 		const url = new URL(typeof input === 'string' ? input : input.url);
 		const method = (init.method ?? 'GET').toUpperCase();
-		const body = init.body === undefined ? null : new Uint8Array(init.body instanceof ArrayBuffer ? init.body : await new Response(init.body).arrayBuffer());
+		const body = init.body === undefined ? null : await received(init.body);
 		const headers = Object.fromEntries(new Headers(init.headers ?? {}).entries());
 		seen.push({ method, url: url.href, path: url.pathname, headers, body });
 		if (url.origin === STORAGE) {
@@ -138,6 +138,26 @@ function fakeCloud(how = {}) {
 }
 
 const encoderOf = (text) => new TextEncoder().encode(text);
+
+/** What a server receives of a request's body: all of it (a Blob read as the server reads it, whatever it refuses). */
+async function received(body) {
+	if (body instanceof ArrayBuffer) return new Uint8Array(body);
+	if (body instanceof Blob) return new Uint8Array(await Blob.prototype.arrayBuffer.call(body));
+	return new Uint8Array(await new Response(body).arrayBuffer());
+}
+
+/** A Blob that refuses to be read whole: a client reads it as a stream, a piece at a time, as fetch sends one. */
+class Unread extends Blob {
+	arrayBuffer() {
+		throw new Error('a Blob is read as it goes out, never whole');
+	}
+	bytes() {
+		throw new Error('a Blob is read as it goes out, never whole');
+	}
+	text() {
+		throw new Error('a Blob is read as it goes out, never whole');
+	}
+}
 const submitted = (seen) => seen.filter((request) => request.method === 'POST' && request.path === '/v1/analyze').map((request) => ({ ...request, json: JSON.parse(new TextDecoder().decode(request.body)) }));
 
 test('auditPdf on the Cloud: one upload, one job submitted under a key of its own, waited for, its event held', async () => {
@@ -234,6 +254,21 @@ test('a check waits for room where the account runs as many jobs as it may, unde
 	assert.equal(early.seen.length, 0);
 });
 
+test('a Blob checked on the Cloud is read as it is sent, and held by the digest taken of it', async () => {
+	const { client, seen } = fakeCloud();
+	const redaction = await client.redactPdf(new Unread([PDF]));
+	assert.equal(redaction.payload.name, 'redacted_pdf');
+	assert.equal(redaction.job.custody.input_sha256, sha256(PDF));
+	const changed = await client.auditPdf(new Unread([PDF, encoderOf('\n')])).catch((error) => error);
+	assert.ok(changed instanceof VerificationError && changed.codes.includes('input_mismatch'), String(changed));
+	const puts = seen.filter((request) => request.method === 'PUT');
+	assert.deepEqual(
+		puts.map((put) => [sha256(put.body), put.headers['content-length']]),
+		[[sha256(PDF), String(PDF.length)], [sha256(Buffer.concat([PDF, Buffer.from('\n')])), String(PDF.length + 1)]]
+	);
+	await assert.rejects(client.uploadBytes(new Blob([]), { filename: 'empty.pdf' }), ValidationError);
+});
+
 test('readEvents reads a held job\'s events, and holds the one event a document job writes to its receipt', async () => {
 	const { client } = fakeCloud();
 	const { job, event } = await client.redactPdf(PDF);
@@ -313,7 +348,14 @@ async function selfHosted(t, how = {}) {
 		request.on('data', (chunk) => chunks.push(chunk));
 		request.on('end', () => {
 			const model = new URL(request.url, 'http://localhost').searchParams.get('models');
-			seen.push({ url: request.url, accept: request.headers.accept, options: request.headers['x-mf-model-options'], body: Buffer.concat(chunks) });
+			seen.push({
+				url: request.url,
+				accept: request.headers.accept,
+				options: request.headers['x-mf-model-options'],
+				body: Buffer.concat(chunks),
+				length: request.headers['content-length'],
+				chunked: request.headers['transfer-encoding']
+			});
 			const key = RECORDED[model];
 			const parts = (request.headers.accept ?? '').startsWith('multipart/form-data');
 			const entry = ANSWERS[parts ? key : model === 'doc-redact' ? 'doc-redact-json' : key];
@@ -348,6 +390,18 @@ test('the checks on a self-hosted server: the event at once, the payload in part
 	await assert.rejects(client.auditPdf(PDF, { waitTimeoutMs: 1000 }), /say how a Cloud job is waited for; a self-hosted server answers within the call/);
 	const stripped = await selfHosted(t, { strip: true });
 	await assert.rejects(stripped.client.auditPdf(PDF), (error) => error instanceof VerificationError && error.codes.includes('receipt_missing'));
+});
+
+test('a Blob checked on a self-hosted server goes out as it is read, its length stated, and is held by its digest', async (t) => {
+	const { client, seen } = await selfHosted(t);
+	assert.equal((await client.auditPdf(new Unread([PDF]))).event.fused_verdict, 'ok');
+	assert.equal((await client.redactPdf(new Unread([PDF]))).payload.name, 'redacted_pdf');
+	const changed = await client.auditPdf(new Unread([PDF.subarray(0, PDF.length - 1)])).catch((error) => error);
+	assert.ok(changed instanceof VerificationError && changed.codes.includes('input_mismatch'), String(changed));
+	assert.deepEqual(
+		seen.slice(0, 2).map((request) => [sha256(request.body), request.length, request.chunked]),
+		[[sha256(PDF), String(PDF.length), undefined], [sha256(PDF), String(PDF.length), undefined]]
+	);
 });
 
 test('fromEnv: the one place the environment says files go, and never two', () => {

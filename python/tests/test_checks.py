@@ -17,6 +17,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from milliframe import (
@@ -42,6 +43,18 @@ PDF = (FIXTURES / "invoice-with-identifiers.pdf").read_bytes()
 MESSAGE = (FIXTURES / "tool-result-hidden-text.json").read_bytes()
 RECORDED = {"doc-forensics": "doc-forensics-json", "doc-redact": "doc-redact", "agent-payload-cdr": "agent-payload-cdr"}
 SIGNATURE = "A" * 86 + "=="
+
+
+def never_read_whole(*sources: Path) -> Any:
+    """``Path.read_bytes`` refused for ``sources``: a file sent by its path is read a piece at a time as it goes out."""
+    real = Path.read_bytes
+
+    def guarded(path: Path) -> bytes:
+        if path in sources:
+            raise AssertionError(f"{path.name} was read whole")
+        return real(path)
+
+    return patch.object(Path, "read_bytes", autospec=True, side_effect=guarded)
 
 
 def recorded(key: str) -> tuple[str, bytes | None]:
@@ -321,6 +334,22 @@ class CloudChecksTest(_Cloud):
             retrying.client.wait_for_job(job.job_id, poll_interval=0.01, raise_on_failure=True)
         self.assertTrue(caught.exception.retryable)
 
+    def test_a_file_checked_by_its_path_is_sent_as_it_is_read_and_held_by_what_was_sent(self) -> None:
+        fake = self.cloud()
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "invoice.pdf"
+            source.write_bytes(PDF)
+            changed = Path(folder) / "changed.pdf"
+            changed.write_bytes(PDF + b"\n")
+            with never_read_whole(source, changed):
+                analysis = fake.client.redact_pdf(source)
+                with self.assertRaises(VerificationError) as caught:  # the receipt binds another input than the one sent
+                    fake.client.audit_pdf(changed)
+        assert analysis.payload is not None and analysis.job is not None and analysis.job.custody is not None
+        self.assertEqual(analysis.job.custody.input_sha256, sha256_bytes(PDF))
+        self.assertEqual([put["body"] for put in fake.storage.seen if put["method"] == "PUT"], [PDF, PDF + b"\n"])  # type: ignore[attr-defined]
+        self.assertIn("input_mismatch", caught.exception.codes)
+
     def test_a_check_waits_for_room_under_the_same_key_within_its_time(self) -> None:
         busy = self.cloud(busy=5)
         self.assertEqual(busy.client.audit_pdf(PDF, poll_interval=0.001).event.fused_verdict, "ok")
@@ -442,7 +471,7 @@ class _Replay(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+        received = self.rfile.read(length)
         model = parse_qs(urlsplit(self.path).query).get("models", [""])[0]
         parts = (self.headers.get("Accept") or "").startswith("multipart/form-data")
         key = RECORDED[model] if parts or model != "doc-redact" else "doc-redact-json"
@@ -451,7 +480,10 @@ class _Replay(BaseHTTPRequestHandler):
         content_type = entry["content_type"]
         if getattr(self.server, "strip", False):
             body, content_type = json.dumps({**json.loads(recorded(key)[0]), "custody": None}).encode(), "application/json"
-        self.server.seen.append({"path": self.path, "options": self.headers.get("x-mf-model-options")})  # type: ignore[attr-defined]
+        self.server.seen.append({  # type: ignore[attr-defined]
+            "path": self.path, "options": self.headers.get("x-mf-model-options"), "body": received,
+            "length": self.headers.get("Content-Length"), "chunked": self.headers.get("Transfer-Encoding"),
+        })  # fmt: skip
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -497,6 +529,23 @@ class SelfHostedChecksTest(unittest.TestCase):
         with self.assertRaises(VerificationError) as caught:
             stripped.audit_pdf(PDF)
         self.assertIn("receipt_missing", caught.exception.codes)
+
+    def test_a_file_given_by_its_path_goes_out_as_it_is_read_its_length_stated(self) -> None:
+        client, seen = self.server()
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "invoice.pdf"
+            source.write_bytes(PDF)
+            changed = Path(folder) / "changed.pdf"
+            changed.write_bytes(PDF[:-1])
+            with never_read_whole(source, changed):
+                self.assertEqual(client.audit_pdf(source).event.fused_verdict, "ok")
+                redaction = client.redact_pdf(source)
+                with self.assertRaises(VerificationError) as caught:  # the answer binds another input than the one sent
+                    client.audit_pdf(changed)
+        assert redaction.payload is not None
+        self.assertEqual(redaction.payload.name, "redacted_pdf")
+        self.assertIn("input_mismatch", caught.exception.codes)
+        self.assertEqual([(request["body"], request["length"], request["chunked"]) for request in seen[:2]], [(PDF, str(len(PDF)), None)] * 2)
 
 
 class _Recording(LocalNanoBackend):

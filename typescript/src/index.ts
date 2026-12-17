@@ -48,6 +48,7 @@ export {
 	type DocForensicsOptions,
 	type DocRedactOptions,
 	type DownloadOutputOptions,
+	type DownloadToFileOptions,
 	type EventArtifacts,
 	type Funding,
 	type InferenceEvent,

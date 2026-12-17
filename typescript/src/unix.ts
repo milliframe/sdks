@@ -16,7 +16,11 @@ interface NodeIncomingMessage {
 
 interface NodeClientRequest {
 	on(event: 'error', listener: (error: Error) => void): unknown;
+	on(event: 'drain' | 'close', listener: () => void): unknown;
+	off(event: 'drain' | 'close', listener: () => void): unknown;
+	write(chunk: Uint8Array): boolean;
 	end(body?: Uint8Array | string): unknown;
+	destroy(error?: Error): unknown;
 }
 
 interface NodeHttp {
@@ -43,12 +47,50 @@ function nodeHttp(): Promise<NodeHttp> {
 	return loaded;
 }
 
-function bodyBytes(body: BodyInit | null | undefined): Uint8Array | string | undefined {
+function bodyBytes(body: BodyInit | null | undefined): Uint8Array | string | Blob | undefined {
 	if (body === undefined || body === null) return undefined;
 	if (typeof body === 'string') return body;
 	if (body instanceof ArrayBuffer) return new Uint8Array(body);
 	if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-	throw new TypeError('A request over a Unix socket sends a string or bytes as its body.');
+	if (typeof Blob !== 'undefined' && body instanceof Blob) return body;
+	throw new TypeError('A request over a Unix socket sends a string, bytes or a Blob as its body.');
+}
+
+/**
+ * A Blob written to `request` a piece at a time as it is read (a file from disk), each piece once the last has gone. A
+ * request closed before its end (the server answered early, or went away) stops it: nothing more is read.
+ */
+async function pump(request: NodeClientRequest, blob: Blob): Promise<void> {
+	let open = true;
+	const closed = () => {
+		open = false;
+	};
+	request.on('close', closed);
+	const reader = blob.stream().getReader();
+	try {
+		while (open) {
+			const { done, value } = await reader.read();
+			if (!open) break;
+			if (done) {
+				request.end();
+				return;
+			}
+			if (!request.write(value)) {
+				await new Promise<void>((resume) => {
+					const go = () => {
+						request.off('drain', go);
+						request.off('close', go);
+						resume();
+					};
+					request.on('drain', go);
+					request.on('close', go);
+				});
+			}
+		}
+		await reader.cancel();
+	} finally {
+		request.off('close', closed);
+	}
 }
 
 function concat(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
@@ -72,7 +114,9 @@ export function unixSocketFetch(socketPath: string): typeof fetch {
 		headers.host ??= url.host;
 		const body = bodyBytes(init.body);
 		if (body !== undefined) {
-			headers['content-length'] = String(typeof body === 'string' ? new TextEncoder().encode(body).byteLength : body.byteLength);
+			headers['content-length'] = String(
+				typeof body === 'string' ? new TextEncoder().encode(body).byteLength : body instanceof Uint8Array ? body.byteLength : body.size
+			);
 		}
 		const http = await nodeHttp();
 		return new Promise<Response>((resolve, reject) => {
@@ -107,7 +151,14 @@ export function unixSocketFetch(socketPath: string): typeof fetch {
 				}
 			);
 			request.on('error', (error) => reject(new TypeError(`${socketPath}: ${error.message}`, { cause: error })));
-			request.end(body);
+			if (body !== undefined && typeof body !== 'string' && !(body instanceof Uint8Array)) {
+				pump(request, body).catch((error: unknown) => {
+					// A file that cannot be read to its end: the request is abandoned, and nothing it held goes further.
+					request.destroy(error instanceof Error ? error : new Error(String(error)));
+				});
+			} else {
+				request.end(body);
+			}
 		});
 	};
 	return send as typeof fetch;

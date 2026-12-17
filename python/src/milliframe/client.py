@@ -3,24 +3,27 @@ Milliframe CLI)."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hmac
+import http.client
 import json
 import math
 import mimetypes
 import os
 import socket
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence, overload
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence, TypeVar, overload
 
+from . import _transfer
 from ._custody import HandedBack, SentRequest, held_to_custody, verification_error
 from ._multipart import MultipartError, form_data_boundary, read_form_data
+from ._transfer import Body, FileInput
 from ._unix import unix_socket_opener
 from ._version import BASE_URL, LOCAL_SERVER_URL, USER_AGENT
 from .errors import (
@@ -175,19 +178,6 @@ def _certificate_problem(data: bytes, receipt: CustodyReceipt) -> str | None:
     return None if same else "its members differ from the receipt the job carries."
 
 
-def _read_local_input(
-    file: str | Path | bytes | bytearray | memoryview,
-    *,
-    filename: str | None = None,
-) -> tuple[bytes, str, Path | None]:
-    if isinstance(file, (bytes, bytearray, memoryview)):
-        return bytes(file), filename or "input.bin", None
-    path = Path(file)
-    if not path.is_file():
-        raise ValidationError(f"Input file does not exist: {path}", code="invalid_request")
-    return path.read_bytes(), filename or path.name, path
-
-
 def status(*, base_url: str = BASE_URL, timeout: float = 10.0) -> Status:
     """Ask the API whether it is open: one GET request to ``/v1/status``, sent and read as :meth:`Client.status` does.
 
@@ -204,14 +194,7 @@ _NO_LOCAL_BACKEND = (
     "local_backend=SubprocessMfBackend(packs=[...]) to run them through the Milliframe CLI on this machine."
 )
 
-#: An upload goes out in pieces of this size, each under the request timeout by itself.
-_UPLOAD_PIECE_BYTES = 256 * 1024
-
-
-def _in_pieces(data: bytes) -> Iterator[bytes]:
-    view = memoryview(data)
-    for start in range(0, len(view), _UPLOAD_PIECE_BYTES):
-        yield bytes(view[start : start + _UPLOAD_PIECE_BYTES])
+_Read = TypeVar("_Read")
 
 
 def _job_failed(job: BatchJob) -> JobFailedError:
@@ -347,15 +330,6 @@ def _weight_extension(given: str | None, filename: str | None) -> str | None:
     return tail.lower() if tail and tail.isascii() and tail.isalnum() and len(tail) <= 16 else None
 
 
-def _input_size(file: str | Path | bytes | bytearray | memoryview) -> int:
-    if isinstance(file, (bytes, bytearray, memoryview)):
-        return len(file)
-    path = Path(file)
-    if not path.is_file():
-        raise ValidationError(f"Input file does not exist: {path}", code="invalid_request")
-    return path.stat().st_size
-
-
 def _replaceable_pdf(path: Path) -> bool:
     """Whether a redacted PDF may take the place of the file at ``path``: a regular file named ``.pdf`` whose first
     bytes are ``%PDF-``, so that a script or a config file that only quotes one is never replaced."""
@@ -366,27 +340,6 @@ def _replaceable_pdf(path: Path) -> bool:
             return handle.read(5) == b"%PDF-"
     except OSError:
         return False
-
-
-def _write_new(target: Path, data: bytes, *, overwrite: bool) -> None:
-    """Write ``data`` to ``target``: created there or not at all, or with ``overwrite`` replaced whole, never left half
-    written."""
-    if not overwrite:
-        try:
-            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        except FileExistsError as err:
-            raise ValidationError(f"{target.name} already exists: choose another path or pass overwrite=True.", code="invalid_request") from err
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data)
-        return
-    handle, temporary = tempfile.mkstemp(dir=target.parent, prefix=".redacting-", suffix=".pdf")
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(data)
-        os.replace(temporary, target)
-    except BaseException:
-        Path(temporary).unlink(missing_ok=True)
-        raise
 
 
 class Client:
@@ -568,6 +521,31 @@ class Client:
             hdrs.update(extra)
         return hdrs
 
+    @overload
+    def _request_raw(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: bytes | Iterable[bytes] | None = ...,
+        headers: Mapping[str, str] | None = ...,
+        timeout: float | None = ...,
+        retryable: bool = ...,
+    ) -> tuple[int, dict[str, str], bytes]: ...
+
+    @overload
+    def _request_raw(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: bytes | Iterable[bytes] | None = ...,
+        headers: Mapping[str, str] | None = ...,
+        timeout: float | None = ...,
+        retryable: bool = ...,
+        read: Callable[[Any], _Read],
+    ) -> tuple[int, dict[str, str], _Read]: ...
+
     def _request_raw(
         self,
         method: str,
@@ -577,7 +555,11 @@ class Client:
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         retryable: bool = False,
-    ) -> tuple[int, dict[str, str], bytes]:
+        read: Callable[[Any], Any] | None = None,
+    ) -> tuple[int, dict[str, str], Any]:
+        """One request, and its answer read whole, or by ``read`` (given the open answer, again for each attempt). A
+        failure to reach the server or to read its answer to the end is retried where ``retryable``; what ``read``
+        raises of its own is not."""
         _validate_http_url(url, label="url")
         attempts = (self.max_retries + 1) if retryable else 1
         req_timeout = self.timeout if timeout is None else float(timeout)
@@ -591,7 +573,7 @@ class Client:
             try:
                 with open_url(request, timeout=req_timeout) as response:  # noqa: S310
                     resp_headers = {k.lower(): v for k, v in response.headers.items()}
-                    return int(response.status), resp_headers, response.read()
+                    return int(response.status), resp_headers, (response.read() if read is None else read(response))
             except urllib.error.HTTPError as err:
                 raw_err = err.read() if hasattr(err, "read") else b""
                 resp_headers = {k.lower(): v for k, v in (err.headers.items() if err.headers else ())}
@@ -606,7 +588,8 @@ class Client:
                     time.sleep(min(delay, 30.0))
                     continue
                 raise api_err from err
-            except (urllib.error.URLError, OSError) as err:
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+                # An answer cut short (IncompleteRead) is the request's failure like any other, said as such.
                 if retryable and attempt + 1 < attempts:
                     time.sleep(min(self.retry_backoff_sec * (2**attempt), 30.0))
                     continue
@@ -621,7 +604,7 @@ class Client:
         path: str,
         *,
         json_body: Mapping[str, Any] | None = None,
-        raw_body: bytes | None = None,
+        body: Body | None = None,
         authenticated: bool = False,
         content_type: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
@@ -629,20 +612,24 @@ class Client:
         timeout: float | None = None,
     ) -> tuple[int, Any]:
         url = self.base_url + path
-        body_bytes = raw_body
+        sent: bytes | Iterable[bytes] | None = None
         resolved_ct = content_type
         if json_body is not None:
-            body_bytes = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+            sent = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
             resolved_ct = resolved_ct or "application/json"
         headers = self._build_headers(
             authenticated=authenticated,
             content_type=resolved_ct,
             extra=extra_headers,
         )
+        if body is not None:
+            # A file goes out as it is read, and its length is stated: a server takes no body of unknown length.
+            sent = body.pieces()
+            headers["Content-Length"] = str(body.size)
         code, _resp_headers, raw = self._request_raw(
             method,
             url,
-            body=body_bytes,
+            body=sent,
             headers=headers,
             timeout=timeout,
             retryable=retryable,
@@ -723,28 +710,32 @@ class Client:
 
     def upload_file(
         self,
-        file: str | Path | bytes | bytearray | memoryview,
+        file: FileInput,
         *,
         filename: str | None = None,
         content_type: str | None = None,
     ) -> UploadTarget:
-        """Create a presigned upload link and ``PUT`` the file with exact signed headers."""
-        raw_bytes, resolved_name, _ = _read_local_input(file, filename=filename)
-        if not raw_bytes:
+        """Create a presigned upload link and ``PUT`` the file with exact signed headers.
+
+        A file given by its path is read a piece at a time as it is sent and never held whole, so a clip of many
+        gigabytes takes no more memory than a few pieces of it. Its length is the one it had when it was opened: a file
+        that grows or shrinks while it is sent is refused (:class:`ValidationError`, code ``input_changed``)."""
+        with _transfer.opened(file, filename) as body:
+            return self._upload(body, content_type if content_type is not None else _guess_content_type(body.name))
+
+    def _upload(self, body: Body, content_type: str | None) -> UploadTarget:
+        """One body to a presigned link: the link asked for at the body's length, then the body sent a piece at a time.
+        The body's :attr:`~Body.sha256` is then the digest of what was sent."""
+        if body.size < 1:
             raise ValidationError("Cannot upload an empty 0-byte file.", code="invalid_request")
-        resolved_ct = content_type if content_type is not None else _guess_content_type(resolved_name)
-        target = self.create_upload(
-            filename=resolved_name,
-            size_bytes=len(raw_bytes),
-            content_type=resolved_ct,
-        )
+        target = self.create_upload(filename=body.name, size_bytes=body.size, content_type=content_type)
 
         # Send only the signed headers required by the presigned URL (never leak Authorization).
         put_headers: dict[str, str] = dict(target.upload_headers)
-        put_headers.setdefault("Content-Length", str(len(raw_bytes)))
-        if put_headers["Content-Length"] != str(len(raw_bytes)):
+        put_headers.setdefault("Content-Length", str(body.size))
+        if put_headers["Content-Length"] != str(body.size):
             raise MilliframeError(
-                f"Presigned upload Content-Length ({put_headers['Content-Length']}) does not match payload size ({len(raw_bytes)})."
+                f"Presigned upload Content-Length ({put_headers['Content-Length']}) does not match payload size ({body.size})."
             )
 
         # In pieces: `timeout` is then how long one piece may stall, and never the cap of a whole upload
@@ -752,7 +743,7 @@ class Client:
         self._request_raw(
             target.upload_method,
             target.upload_url,
-            body=_in_pieces(raw_bytes),
+            body=body.pieces(),
             headers=put_headers,
             retryable=False,
         )
@@ -762,7 +753,7 @@ class Client:
         self,
         *,
         source_uri: str | None = None,
-        file: str | Path | bytes | bytearray | memoryview | None = None,
+        file: FileInput | None = None,
         filename: str | None = None,
         content_type: str | None = None,
         model: str | None = None,
@@ -783,7 +774,7 @@ class Client:
 
         Accepts either ``source_uri`` (an existing ``r2://`` upload URI or presigned
         ``https://`` URL) or a local ``file`` path / raw ``bytes`` (which is uploaded
-        automatically via ``POST /v1/uploads`` and direct ``PUT``).
+        automatically via ``POST /v1/uploads`` and direct ``PUT``, a file read as it is sent).
 
         Nothing is charged per job: a job draws on minutes of media (video, audio) or scans (an image, a document, a 3D
         asset) that were included or bought before. It runs on the minutes and scans the plan includes this month, then
@@ -824,25 +815,29 @@ class Client:
                     code="invalid_request",
                 )
 
-        resolved_source = source_uri
-        inferred_name = filename
-        inferred_ct = content_type
-        if file is not None:
-            raw_bytes, resolved_name, _ = _read_local_input(file, filename=filename)
-            inferred_name = resolved_name
-            inferred_ct = content_type if content_type is not None else _guess_content_type(resolved_name)
-            uploaded = self.upload_file(raw_bytes, filename=resolved_name, content_type=inferred_ct)
-            resolved_source = uploaded.source_uri
-        elif inferred_name is None and resolved_source:
-            inferred_name = urllib.parse.urlsplit(resolved_source).path
+        if idempotency_key is not None and not 8 <= len(idempotency_key) <= 200:
+            raise ValidationError("idempotency_key must be between 8 and 200 characters.", code="invalid_idempotency_key")
 
-        resolved_kind = media_kind or _infer_media_kind(inferred_name, inferred_ct)
-        if resolved_kind is None:
-            raise ValidationError(
-                "Could not infer media_kind from filename or content_type; pass media_kind='video'|'audio'|'image'|'document'.",
-                code="invalid_request",
-            )
-        validate_media_kind(resolved_kind)
+        with contextlib.ExitStack() as stack:
+            upload: Body | None = None
+            inferred_name = filename
+            inferred_ct = content_type
+            if file is not None:
+                upload = stack.enter_context(_transfer.opened(file, filename))
+                inferred_name = upload.name
+                inferred_ct = content_type if content_type is not None else _guess_content_type(upload.name)
+            elif inferred_name is None and source_uri:
+                inferred_name = urllib.parse.urlsplit(source_uri).path
+
+            # What the job is, said before anything is uploaded: a file whose kind cannot be told is not sent at all.
+            resolved_kind = media_kind or _infer_media_kind(inferred_name, inferred_ct)
+            if resolved_kind is None:
+                raise ValidationError(
+                    "Could not infer media_kind from filename or content_type; pass media_kind='video'|'audio'|'image'|'document'.",
+                    code="invalid_request",
+                )
+            validate_media_kind(resolved_kind)
+            resolved_source = self._upload(upload, inferred_ct).source_uri if upload is not None else source_uri
 
         body: dict[str, Any] = {
             "models": resolved_models,
@@ -869,11 +864,6 @@ class Client:
 
         extra_headers: dict[str, str] = {}
         if idempotency_key is not None:
-            if not 8 <= len(idempotency_key) <= 200:
-                raise ValidationError(
-                    "idempotency_key must be between 8 and 200 characters.",
-                    code="invalid_idempotency_key",
-                )
             extra_headers["Idempotency-Key"] = idempotency_key
 
         _, payload = self._request_json(
@@ -1003,6 +993,11 @@ class Client:
         is held to the job's own receipt. ``verify_digest=False`` skips only that last comparison, to inspect bytes
         that do not match; the receipt is verified all the same.
 
+        With ``destination`` the artifact is never held in memory: it is written a piece at a time, each hashed as it
+        comes, into a file of its own beside ``destination``, and takes that name (replacing what was there) only once
+        it is whole and its digest holds. A download that fails its digest or stops half way leaves nothing behind,
+        and a file already at ``destination`` is left as it was. The path is returned.
+
         A bare URL carries no receipt, so its bytes come back as they are: pass the job to have them verified.
         """
         expected_sha256: str | None = None
@@ -1026,33 +1021,37 @@ class Client:
         if same_origin:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
-        _, _, data = self._request_raw("GET", url, headers=headers, retryable=True)
-
-        # The digest before the bytes: nothing that fails is returned or written.
-        if verify_digest and expected_sha256 is not None:
-            actual = sha256_bytes(data)
-            if not hmac.compare_digest(actual, expected_sha256):
+        def held(actual: str, read_back: Callable[[], bytes]) -> None:
+            # The digest before the bytes: nothing that fails is returned or written.
+            if verify_digest and expected_sha256 is not None and not hmac.compare_digest(actual, expected_sha256):
                 raise VerificationError(
                     f"Downloaded artifact {artifact!r} failed SHA-256 verification: "
                     f"expected {expected_sha256}, got {actual}.",
                     problems=(f"{artifact} is not the file the job's custody record binds",),
                     codes=(semantics.OUTPUT_MISMATCH,),
                 )
-        if verify_digest and certificate_of is not None:
-            mismatch = _certificate_problem(data, certificate_of)
-            if mismatch is not None:
-                raise VerificationError(
-                    f"The downloaded audit certificate is not the job's own receipt: {mismatch}",
-                    problems=("audit_certificate is not the job's own custody record",),
-                    codes=(semantics.OUTPUT_MISMATCH,),
-                )
+            if verify_digest and certificate_of is not None:
+                mismatch = _certificate_problem(read_back(), certificate_of)
+                if mismatch is not None:
+                    raise VerificationError(
+                        f"The downloaded audit certificate is not the job's own receipt: {mismatch}",
+                        problems=("audit_certificate is not the job's own custody record",),
+                        codes=(semantics.OUTPUT_MISMATCH,),
+                    )
 
-        if destination is not None:
-            dest_path = Path(destination)
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(data)
-            return dest_path
-        return data
+        if destination is None:
+            _, _, data = self._request_raw("GET", url, headers=headers, retryable=True)
+            held(sha256_bytes(data) if verify_digest and expected_sha256 is not None else "", lambda: data)
+            return data
+
+        dest_path = Path(destination)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        return _transfer.downloaded(
+            lambda read: self._request_raw("GET", url, headers=headers, retryable=True, read=read)[2],
+            dest_path,
+            # A certificate is the job's receipt, a small file: read back whole to be compared with it.
+            lambda actual, written: held(actual, written.read_bytes),
+        )
 
     def _verified_job_artifact(self, job: BatchJob, artifact: str) -> tuple[str, str | None]:
         """Where ``artifact`` is and the digest its bytes must have, once the job's receipt holds: before any request."""
@@ -1431,12 +1430,14 @@ class Client:
                     mode=mode,
                     session_id=session_id,
                 )
-                input_bytes = data_bytes if data_bytes is not None else file_path.read_bytes()  # type: ignore[union-attr]
                 back = None
                 if handed is not None:
                     handed_name, handed_bytes = handed
                     back = HandedBack(None, handed_name, _guess_content_type(handed_name), handed_bytes)
-                return held_to_custody(event_raw, back, input_bytes, source=type(backend).__name__)
+                # A file the CLI read by its path is hashed here as it streams, never read whole.
+                return held_to_custody(
+                    event_raw, back, data_bytes, source=type(backend).__name__, input_file=file_path if data_bytes is None else None
+                )
             local_event = backend.analyze(
                 data=data_bytes,
                 file_path=file_path,
@@ -1473,9 +1474,6 @@ class Client:
                 code="invalid_request",
             )
 
-        raw_bytes, resolved_name, _ = _read_local_input(file, filename=filename)
-        resolved_ct = content_type or _guess_content_type(resolved_name) or "application/octet-stream"
-
         query_params: list[tuple[str, str]] = []
         if resolved_models:
             query_params.append(("models", ",".join(resolved_models)))
@@ -1493,24 +1491,30 @@ class Client:
         # What the server will read: the request its receipt must bind.
         request = SentRequest(tuple(resolved_models), json.loads(sent_options) if sent_options is not None else None, mode)
 
-        if payload:
-            return self._analyze_in_parts(f"/v1/analyze{qs}", raw_bytes, resolved_ct, extra_headers, request)
-        _, answer = self._request_json(
-            "POST",
-            f"/v1/analyze{qs}",
-            raw_body=raw_bytes,
-            authenticated=False,
-            content_type=resolved_ct,
-            extra_headers=extra_headers or None,
-            retryable=False,
-        )
+        # A file given by its path goes out as it is read, never held whole, and is held to the receipt by the digest of
+        # what was sent.
+        with _transfer.opened(file, filename) as body:
+            resolved_ct = content_type or _guess_content_type(body.name) or "application/octet-stream"
+            if payload:
+                return self._analyze_in_parts(f"/v1/analyze{qs}", body, resolved_ct, extra_headers, request)
+            _, answer = self._request_json(
+                "POST",
+                f"/v1/analyze{qs}",
+                body=body,
+                authenticated=False,
+                content_type=resolved_ct,
+                extra_headers=extra_headers or None,
+                retryable=False,
+            )
+            sent = body.sha256
         # Its JSON answer binds the request with output json. It is read once, here: an answer that is no event this SDK
         # reads raises MilliframeError, and one that does not hold to what it says, its receipt, the input sent or the
         # request sent raises VerificationError.
         return held_to_custody(
             answer,
             None,
-            raw_bytes,
+            None,
+            input_sha256=sent,
             source=self.base_url + "/v1/analyze",
             request=request,
             output="json",
@@ -1626,8 +1630,10 @@ class Client:
 
         A file already at ``output_path`` is kept unless ``overwrite``, and ``overwrite`` replaces only a PDF (a file
         named ``.pdf`` that starts with ``%PDF-``), never the input itself; both are checked before anything is sent and
-        again just before the write. A redaction is written whole or not at all. Where the pack refused the file and
-        handed nothing on, nothing is written and :class:`ApiError` says so (its ``body`` is the event).
+        again just before the write. A redaction is written whole or not at all: synced to disk in a file of its own
+        beside ``output_path``, then given that name in one step, so a write that fails leaves nothing behind. Where the
+        pack refused the file and handed nothing on, nothing is written and :class:`ApiError` says so (its ``body`` is
+        the event).
         """
         target = Path(output_path).expanduser()
         if target.exists() and not overwrite:
@@ -1648,7 +1654,7 @@ class Client:
             raise ApiError(f"doc-redact refused the file ({state}): nothing was written to {target.name}.", code=str(state), body=analysis.event.raw)
         if target.exists() and (not overwrite or not _replaceable_pdf(target)):  # it may have changed while the check ran
             raise ValidationError(f"{target.name} changed while the check ran and is not a PDF to replace: nothing was written over it.", code="invalid_request")
-        _write_new(target, analysis.payload.data, overwrite=overwrite)
+        _transfer.written_whole(target, analysis.payload.data, overwrite=overwrite)
         return analysis
 
     def sanitize_payload(
@@ -1781,7 +1787,7 @@ class Client:
         self-hosted server and through the CLI, :meth:`analyze` holds what it sends and what comes back, and the CLI's
         record is held to the request it was given here (it states its options nowhere else); an answer that carries no
         custody record vouches for nothing and is refused. On the Cloud API, the job's (:meth:`_run_pack_job`)."""
-        if _input_size(file) < 1:
+        if _transfer.size_of(file) < 1:
             raise ValidationError(f"{call} was given an empty file: there is nothing to check.", code="invalid_request")
         model_options = {model: dict(options)} if options else None
         if self.runtime == "cloud":
@@ -1829,8 +1835,10 @@ class Client:
         own statement of it could differ from."""
         output = "both" if payload else "json"
         deadline = time.monotonic() + (600.0 if wait_timeout is None else float(wait_timeout))
-        raw_bytes, name, _ = _read_local_input(file, filename=filename)
-        upload = self.upload_file(raw_bytes, filename=name, content_type=content_type)
+        # Uploaded once, a file read as it is sent; the receipt is held to the digest of what was sent.
+        with _transfer.opened(file, filename) as body:
+            upload = self._upload(body, content_type)
+            name, sent = body.name, body.sha256
         key = f"milliframe-{uuid.uuid4().hex}"
         pause = 1.0 if poll_interval is None else float(poll_interval)
         while True:
@@ -1866,7 +1874,7 @@ class Client:
         events = _event_lines(events_raw if isinstance(events_raw, bytes) else b"", job.job_id)
         if len(events) != 1:
             raise MilliframeError(f"A document job answers with one event; job {job.job_id}'s events.jsonl holds {len(events)}.")
-        verification, problems = _verify_custody(job, input_bytes=raw_bytes, event=events[0])
+        verification, problems = _verify_custody(job, input_sha256=sent, event=events[0])
         if problems:
             raise verification_error(f"Job {job.job_id}'s answer does not hold to its receipt.", problems)
         if not verification.checked_files.get("result"):
@@ -1925,7 +1933,7 @@ class Client:
     def _analyze_in_parts(
         self,
         path: str,
-        raw_bytes: bytes,
+        sent: Body,
         content_type: str,
         extra_headers: Mapping[str, str],
         request: SentRequest,
@@ -1939,7 +1947,9 @@ class Client:
             accept=_PARTS_ACCEPT,
             extra=extra_headers or None,
         )
-        _, answer_headers, body = self._request_raw("POST", url, body=raw_bytes, headers=headers, retryable=False)
+        headers["Content-Length"] = str(sent.size)
+        _, answer_headers, body = self._request_raw("POST", url, body=sent.pieces(), headers=headers, retryable=False)
+        input_sha256 = sent.sha256
         try:
             boundary = form_data_boundary(answer_headers.get("content-type"))
             parts = read_form_data(body, boundary) if boundary is not None else None
@@ -1952,7 +1962,7 @@ class Client:
                 event_json = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, ValueError) as err:
                 raise MilliframeError(f"{url} did not answer with JSON.") from err
-            return held_to_custody(event_json, None, raw_bytes, source=url, request=request, output="json")
+            return held_to_custody(event_json, None, None, input_sha256=input_sha256, source=url, request=request, output="json")
         events = [part for part in parts if part.name == "event"]
         if len(events) != 1 or events[0].filename is not None:
             raise MilliframeError(f"{url} answered in parts without its one event part.")
@@ -1973,4 +1983,4 @@ class Client:
         handed = (
             HandedBack(others[0].name, others[0].filename, others[0].content_type, others[0].data) if others else None
         )
-        return held_to_custody(event_raw, handed, raw_bytes, source=url, request=request, output="both")
+        return held_to_custody(event_raw, handed, None, input_sha256=input_sha256, source=url, request=request, output="both")

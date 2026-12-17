@@ -167,8 +167,8 @@ class _Answer:
         self.headers = {"Content-Type": content_type}
         self._body = io.BytesIO(body)
 
-    def read(self) -> bytes:
-        return self._body.read()
+    def read(self, size: int = -1) -> bytes:
+        return self._body.read(size)
 
     def __enter__(self) -> _Answer:
         return self

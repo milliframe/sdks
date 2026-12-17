@@ -3,6 +3,7 @@ returns it (:func:`held_to_custody`), with the request it was sent (:func:`reque
 
 from __future__ import annotations
 
+import hmac
 import itertools
 from pathlib import Path
 from typing import Any, Iterable, Mapping, NamedTuple, Sequence
@@ -11,7 +12,7 @@ from . import semantics
 from .errors import MilliframeError, VerificationError
 from .semantics import Problem, codes_of
 from .types import Analysis, InferenceEvent, Payload
-from .verification import RESULT_OUTPUT_KEY, _verify_custody, compute_params_sha256
+from .verification import RESULT_OUTPUT_KEY, _verify_custody, compute_params_sha256, sha256_bytes, sha256_file
 
 
 class HandedBack(NamedTuple):
@@ -101,8 +102,12 @@ def held_to_custody(
     output: str = "both",
     payload_asked: bool = True,
     input_file: Path | None = None,
+    input_sha256: str | None = None,
 ) -> Analysis:
     """The event and the payload ``source`` handed back, held to the event's own custody record and to what it says.
+
+    The input sent is given as its bytes, as the file that was sent (hashed here as it streams), or as the digest taken
+    of it as it was sent (``input_sha256``): a file is never read whole to be held.
 
     The event must not contradict itself (:mod:`milliframe.semantics`: ``ok`` and its verdict, a refusal that hands
     nothing on, no input bound as its own output). Its record must bind the event's result and the input that was sent,
@@ -158,7 +163,21 @@ def held_to_custody(
             problems.append(Problem(semantics.OUTPUT_UNBOUND, f"outputs_sha256.{name or '<none>'} is not bound"))
             headline = headline or f"{source} handed back a payload ({name or 'unnamed'}) that the event binds nothing under."
             name = None
-    if handed is not None and input_bytes is not None and handed.data == input_bytes and event_raw.get("fused_verdict") != "ok":
+    # The input as it was sent, by its digest: taken once, and the same that is held to the record below.
+    if input_bytes is not None:
+        sent = sha256_bytes(input_bytes)
+    elif input_sha256 is not None:
+        sent = input_sha256
+    elif input_file is not None:
+        sent = sha256_file(input_file)
+    else:
+        sent = None
+    if (
+        handed is not None
+        and sent is not None
+        and event_raw.get("fused_verdict") != "ok"
+        and hmac.compare_digest(sha256_bytes(handed.data), sent)
+    ):
         # A transformed answer never hands its input back as the output; a clean pass-through (an ok verdict) may.
         problems.append(
             Problem(semantics.INPUT_AS_OUTPUT, f"The payload {source} handed back is the input itself, byte for byte.")
@@ -166,8 +185,7 @@ def held_to_custody(
     try:
         check, found = _verify_custody(
             dict(event_raw),
-            input_bytes=input_bytes,
-            input_file=input_file if input_bytes is None else None,
+            input_sha256=sent,
             outputs={name: handed.data} if handed is not None and name is not None else None,
         )
     except ValueError as err:

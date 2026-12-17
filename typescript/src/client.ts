@@ -28,6 +28,7 @@ import {
 	type CreateUploadOptions,
 	type CustodyReceipt,
 	type DownloadOutputOptions,
+	type DownloadToFileOptions,
 	type Funding,
 	type LocalAnalyzeAdapter,
 	type InferenceEvent,
@@ -50,13 +51,14 @@ import {
 	validateMode,
 	validateOutput
 } from './types.js';
-import { type SentRequest, heldToCustody, verificationError } from './custody.js';
+import { type SentInput, type SentRequest, heldToCustody, verificationError } from './custody.js';
+import { isBlob, nodeFiles, readBack, receiveToFile, sha256Blob } from './files.js';
 import { parseJson } from './json.js';
 import { analyzeLocally } from './local.js';
 import { type FormPart, MultipartError, formDataBoundary, readFormData } from './multipart.js';
 import { ProblemCode, semanticProblems } from './semantics.js';
 import { unixSocketFetch } from './unix.js';
-import { canonicalJson, computeParamsSha256, sha256Bytes, toArrayBuffer, verifyCustody, wireJson, wireOptions } from './verification.js';
+import { bufferSource, canonicalJson, computeParamsSha256, sha256Bytes, verifyCustody, wireJson, wireOptions } from './verification.js';
 import { BASE_URL, LOCAL_SERVER_URL } from './version.js';
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
@@ -158,6 +160,30 @@ async function normalizeBytes(input: Uint8Array | ArrayBuffer | Blob): Promise<U
 	if (input instanceof Uint8Array) return input;
 	if (input instanceof ArrayBuffer) return new Uint8Array(input);
 	return new Uint8Array(await input.arrayBuffer());
+}
+
+/**
+ * What a request sends for `data`: a `Blob` as it is, which `fetch` reads a piece at a time (a file `fs.openAsBlob`
+ * opened is read from disk as it goes), and bytes as a view of themselves, never copied first.
+ */
+function sendable(data: Uint8Array | ArrayBuffer | Blob): { body: Blob | ArrayBuffer | Uint8Array<ArrayBuffer>; size: number } {
+	if (isBlob(data)) return { body: data, size: data.size };
+	const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+	return { body: bufferSource(bytes), size: bytes.byteLength };
+}
+
+/**
+ * The input as a custody record is held to it: bytes as they are, and a `Blob` by its digest and length, taken before it
+ * is sent (a piece at a time where the runtime hashes in pieces). A file that changes before it is sent is sent as what
+ * it became, and the record of it then binds another input than the one held: it is refused.
+ */
+async function heldInput(data: Uint8Array | Blob): Promise<SentInput> {
+	return isBlob(data) ? { sha256: await sha256Blob(data), size: data.size } : data;
+}
+
+/** The input as `verifyCustody` takes it: its bytes as an option, or its digest beside the options. */
+function custodyInput(sent: SentInput): [{ inputBytes?: Uint8Array }, string | undefined] {
+	return sent instanceof Uint8Array ? [{ inputBytes: sent }, undefined] : [{}, sent.sha256];
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -618,7 +644,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		path: string,
 		options: {
 			jsonBody?: Record<string, unknown>;
-			rawBody?: Uint8Array;
+			rawBody?: Uint8Array | Blob;
 			authenticated?: boolean;
 			contentType?: string;
 			extraHeaders?: Record<string, string>;
@@ -633,7 +659,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			body = JSON.stringify(options.jsonBody);
 			contentType = contentType ?? 'application/json';
 		} else if (options.rawBody !== undefined) {
-			body = toArrayBuffer(options.rawBody);
+			body = sendable(options.rawBody).body;
 		}
 		const headers = this.buildHeaders({
 			authenticated: options.authenticated,
@@ -758,33 +784,34 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		return payload as UploadTarget;
 	}
 
-	/** Create a presigned upload link and `PUT` raw bytes with exact signed headers. */
+	/**
+	 * Create a presigned upload link and `PUT` raw bytes with exact signed headers. A `Blob` is sent as it is read and
+	 * never held whole: in Node.js, `await fs.openAsBlob(path)` uploads a file of many gigabytes from disk.
+	 */
 	async uploadBytes(data: Uint8Array | ArrayBuffer | Blob, options: UploadBytesOptions): Promise<UploadTarget> {
-		const bytes = await normalizeBytes(data);
-		if (bytes.byteLength < 1) {
+		const { body, size } = sendable(data);
+		if (size < 1) {
 			throw new ValidationError('Cannot upload an empty 0-byte payload.', { code: 'invalid_request' });
 		}
 		const contentType = options.contentType ?? guessContentType(options.filename);
 		const target = await this.createUpload({
 			filename: options.filename,
-			sizeBytes: bytes.byteLength,
+			sizeBytes: size,
 			contentType
 		});
 
 		const putHeaders: Record<string, string> = { ...(target.upload_headers ?? {}) };
 		if (!putHeaders['Content-Length'] && !putHeaders['content-length']) {
-			putHeaders['Content-Length'] = String(bytes.byteLength);
+			putHeaders['Content-Length'] = String(size);
 		}
 		const signedLength = putHeaders['Content-Length'] ?? putHeaders['content-length'];
-		if (signedLength !== String(bytes.byteLength)) {
-			throw new MilliframeError(
-				`Presigned upload Content-Length (${signedLength}) does not match payload size (${bytes.byteLength}).`
-			);
+		if (signedLength !== String(size)) {
+			throw new MilliframeError(`Presigned upload Content-Length (${signedLength}) does not match payload size (${size}).`);
 		}
 
 		// Never leak Authorization to the presigned storage URL.
 		await this.requestRaw(target.upload_method || 'PUT', target.upload_url, {
-			body: toArrayBuffer(bytes),
+			body,
 			headers: putHeaders,
 			// `timeoutMs` is the wait for an answer: it would cut off any upload that takes longer to send.
 			timeoutMs: this.transferTimeoutMs,
@@ -866,22 +893,20 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			}
 		}
 
-		let sourceUri = options.sourceUri;
 		let filename = options.filename;
 		let contentType = options.contentType;
 		if (options.data !== undefined) {
 			filename = filename ?? 'input.bin';
 			contentType = contentType ?? guessContentType(filename);
-			const uploaded = await this.uploadBytes(options.data, { filename, contentType });
-			sourceUri = uploaded.source_uri;
-		} else if (!filename && sourceUri) {
+		} else if (!filename && options.sourceUri) {
 			try {
-				filename = new URL(sourceUri).pathname;
+				filename = new URL(options.sourceUri).pathname;
 			} catch {
-				filename = sourceUri;
+				filename = options.sourceUri;
 			}
 		}
 
+		// What the job is, said before anything is uploaded: data whose kind cannot be told is not sent at all.
 		const mediaKind = options.mediaKind ?? inferMediaKind(filename, contentType);
 		if (!mediaKind) {
 			throw new ValidationError(
@@ -890,6 +915,13 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			);
 		}
 		validateMediaKind(mediaKind);
+		if (options.idempotencyKey !== undefined && (options.idempotencyKey.length < 8 || options.idempotencyKey.length > 200)) {
+			throw new ValidationError('idempotencyKey must be between 8 and 200 characters.', {
+				code: 'invalid_idempotency_key'
+			});
+		}
+		const sourceUri =
+			options.data !== undefined ? (await this.uploadBytes(options.data, { filename: filename as string, contentType })).source_uri : options.sourceUri;
 
 		const jsonBody: Record<string, unknown> = {
 			models,
@@ -908,11 +940,6 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 
 		const extraHeaders: Record<string, string> = {};
 		if (options.idempotencyKey !== undefined) {
-			if (options.idempotencyKey.length < 8 || options.idempotencyKey.length > 200) {
-				throw new ValidationError('idempotencyKey must be between 8 and 200 characters.', {
-					code: 'invalid_idempotency_key'
-				});
-			}
 			extraHeaders['Idempotency-Key'] = options.idempotencyKey;
 		}
 
@@ -1028,14 +1055,25 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	 * is held to the job's own receipt. `verifyDigest: false` skips only that last comparison, to inspect bytes that do
 	 * not match; the receipt is verified all the same.
 	 *
+	 * With `destination` (Node.js) the artifact is never held in memory: it is written a piece at a time, each hashed as it
+	 * comes, into a file of its own beside `destination`, and takes that name (replacing what was there) only once it is
+	 * whole and its digest holds. A download that fails its digest or stops half way leaves nothing behind, and a file
+	 * already at `destination` is left as it was. The path is returned.
+	 *
 	 * A bare URL carries no receipt, so its bytes come back as they are: pass the job to have them verified.
 	 */
+	downloadOutput(urlOrJob: string | BatchJob, options: DownloadToFileOptions): Promise<string>;
+	downloadOutput(urlOrJob: string | BatchJob, options?: DownloadOutputOptions): Promise<Uint8Array>;
 	async downloadOutput(
 		urlOrJob: string | BatchJob,
-		options: DownloadOutputOptions = {}
-	): Promise<Uint8Array> {
+		options: DownloadOutputOptions & { destination?: string } = {}
+	): Promise<Uint8Array | string> {
 		const artifact = options.artifact ?? 'output_media';
 		const verifyDigest = options.verifyDigest ?? true;
+		const destination = options.destination;
+		if (destination !== undefined && (typeof destination !== 'string' || destination.length === 0)) {
+			throw new ValidationError('destination is the path of the file to write the artifact to.', { code: 'invalid_request' });
+		}
 		let url: string;
 		let expectedDigest: string | null = null;
 		let certificateOf: CustodyReceipt | null = null;
@@ -1062,7 +1100,35 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			}
 		}
 
+		// The digest before the bytes: nothing that fails is returned or given its name.
+		const held = async (actual: string | null, read: () => Promise<Uint8Array>): Promise<void> => {
+			if (verifyDigest && expectedDigest !== null && actual !== expectedDigest) {
+				throw new VerificationError(
+					`Downloaded artifact ${JSON.stringify(artifact)} failed SHA-256 verification: expected ${expectedDigest}, got ${actual}.`,
+					{ problems: [`${artifact} is not the file the job's custody record binds`], codes: [ProblemCode.OUTPUT_MISMATCH] }
+				);
+			}
+			if (verifyDigest && certificateOf !== null) {
+				const mismatch = certificateProblem(await read(), certificateOf);
+				if (mismatch !== null) {
+					throw new VerificationError(`The downloaded audit certificate is not the job's own receipt: ${mismatch}`, {
+						problems: ["audit_certificate is not the job's own custody record"],
+						codes: [ProblemCode.OUTPUT_MISMATCH]
+					});
+				}
+			}
+		};
+
+		if (destination !== undefined && (await nodeFiles()) === null) {
+			throw new ValidationError('destination names a file to write, which a client does in Node.js only: leave it out to have the bytes.', {
+				code: 'invalid_request'
+			});
+		}
 		const response = await this.requestRaw('GET', url, { headers, timeoutMs: this.transferTimeoutMs, retryable: true });
+		if (destination !== undefined) {
+			// A certificate is the job's receipt, a small file: read back whole to be compared with it.
+			return receiveToFile(response, destination, url, (actual, written) => held(actual, () => readBack(written)));
+		}
 		let bytes: Uint8Array;
 		try {
 			bytes = new Uint8Array(await response.arrayBuffer());
@@ -1070,26 +1136,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			const reason = cause instanceof Error ? cause.message : String(cause);
 			throw new MilliframeError(`${url} could not be read to its end: ${reason}`, { cause });
 		}
-
-		// The digest before the bytes: nothing that fails is returned.
-		if (verifyDigest && expectedDigest !== null) {
-			const actual = await sha256Bytes(bytes);
-			if (actual !== expectedDigest) {
-				throw new VerificationError(
-					`Downloaded artifact ${JSON.stringify(artifact)} failed SHA-256 verification: expected ${expectedDigest}, got ${actual}.`,
-					{ problems: [`${artifact} is not the file the job's custody record binds`], codes: [ProblemCode.OUTPUT_MISMATCH] }
-				);
-			}
-		}
-		if (verifyDigest && certificateOf !== null) {
-			const mismatch = certificateProblem(bytes, certificateOf);
-			if (mismatch !== null) {
-				throw new VerificationError(`The downloaded audit certificate is not the job's own receipt: ${mismatch}`, {
-					problems: ["audit_certificate is not the job's own custody record"],
-					codes: [ProblemCode.OUTPUT_MISMATCH]
-				});
-			}
-		}
+		await held(verifyDigest && expectedDigest !== null ? await sha256Bytes(bytes) : null, async () => bytes);
 		return bytes;
 	}
 
@@ -1314,7 +1361,8 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			return payload ? held : (held.event as AnalyzeResult<R>);
 		}
 
-		const bytes = await normalizeBytes(options.data);
+		// A Blob goes out as it is read, never held whole; bytes as a view of themselves.
+		const data = isBlob(options.data) ? options.data : await normalizeBytes(options.data);
 		const params = new URLSearchParams();
 		if (resolvedModels.length > 0) params.set('models', resolvedModels.join(','));
 		if (mode !== 'enforce') params.set('mode', mode);
@@ -1332,12 +1380,13 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		const contentType = options.contentType ?? guessContentType(options.filename) ?? 'application/octet-stream';
 		// What the server will read, read back before anything is sent: the request its receipt must bind.
 		const request: SentRequest = { models: resolvedModels, modelOptions: readOptionsBack(sentOptions), mode };
+		const input = await heldInput(data);
 
 		if (payload) {
-			return this.analyzeInParts(`/v1/analyze${query}`, bytes, contentType, extraHeaders, request);
+			return this.analyzeInParts(`/v1/analyze${query}`, data, input, contentType, extraHeaders, request);
 		}
 		const answer = await this.requestJson('POST', `/v1/analyze${query}`, {
-			rawBody: bytes,
+			rawBody: data,
 			authenticated: false,
 			contentType,
 			extraHeaders: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined,
@@ -1345,7 +1394,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		});
 		// Its JSON answer binds the request with output json: held to what it says, its receipt, the input sent and the
 		// request sent.
-		const { event: verified } = await heldToCustody(answer, null, bytes, `${this.baseUrl}/v1/analyze`, request, 'json', false);
+		const { event: verified } = await heldToCustody(answer, null, input, `${this.baseUrl}/v1/analyze`, request, 'json', false);
 		return verified as AnalyzeResult<R>;
 	}
 
@@ -1515,8 +1564,11 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	 * no custody record vouches for nothing and is refused. On the Cloud API, the job's.
 	 */
 	private async runPack(model: string, data: Uint8Array | ArrayBuffer | Blob, run: PackRun): Promise<Analysis> {
-		const bytes = await normalizeBytes(data);
-		if (bytes.byteLength < 1) throw new ValidationError(`${run.call} was given an empty file: there is nothing to check.`, { code: 'invalid_request' });
+		// A Blob sent to the Cloud API or to a server is read as it goes out, never held whole; a browser pack reads bytes.
+		const input = isBlob(data) && this.runtime !== 'browser_wasm' ? data : await normalizeBytes(data);
+		if ((isBlob(input) ? input.size : input.byteLength) < 1) {
+			throw new ValidationError(`${run.call} was given an empty file: there is nothing to check.`, { code: 'invalid_request' });
+		}
 		const modelOptions = run.options !== undefined && Object.keys(run.options).length > 0 ? ({ [model]: run.options } as ModelOptionsMap) : undefined;
 		if (this.runtime === 'cloud') {
 			// How the job is waited for is said before anything is uploaded or submitted.
@@ -1525,7 +1577,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 					throw new ValidationError(`${label} must be a number of milliseconds above 0.`, { code: 'invalid_request' });
 				}
 			}
-			return this.runPackJob(model, bytes, modelOptions, run);
+			return this.runPackJob(model, input, modelOptions, run);
 		}
 		const unwaited = given({ waitTimeoutMs: run.waitTimeoutMs, pollIntervalMs: run.pollIntervalMs });
 		const here = this.runtime === 'self_hosted' ? 'a self-hosted server' : 'a browser pack';
@@ -1542,11 +1594,11 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			if (!mounts.includes(model)) {
 				throw new ValidationError(`${run.call} runs ${model}; this browser pack mounts ${mounts.join(', ') || 'nothing'}.`, { code: 'invalid_request' });
 			}
-			analysis = await analyzeLocally(adapter, bytes, { models: [model], modelOptions, mode: 'enforce' }, run.payload, 'the browser pack');
+			analysis = await analyzeLocally(adapter, input as Uint8Array, { models: [model], modelOptions, mode: 'enforce' }, run.payload, 'the browser pack');
 		} else if (run.payload) {
-			analysis = await this.analyze({ data: bytes, filename: run.filename, contentType: run.contentType, model, modelOptions, payload: true });
+			analysis = await this.analyze({ data: input, filename: run.filename, contentType: run.contentType, model, modelOptions, payload: true });
 		} else {
-			const event = (await this.analyze({ data: bytes, filename: run.filename, contentType: run.contentType, model, modelOptions })) as InferenceEvent;
+			const event = (await this.analyze({ data: input, filename: run.filename, contentType: run.contentType, model, modelOptions })) as InferenceEvent;
 			analysis = { event, payload: null };
 		}
 		if (analysis.event.custody === null || analysis.event.custody === undefined) {
@@ -1567,10 +1619,12 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	 * beside the input sent, and the receipt to the request this client sent, which the job's own statement of it could
 	 * differ from.
 	 */
-	private async runPackJob(model: string, bytes: Uint8Array, modelOptions: ModelOptionsMap | undefined, run: PackRun): Promise<Analysis> {
+	private async runPackJob(model: string, data: Uint8Array | Blob, modelOptions: ModelOptionsMap | undefined, run: PackRun): Promise<Analysis> {
 		const output: OutputMode = run.payload ? 'both' : 'json';
 		const deadline = Date.now() + (run.waitTimeoutMs ?? 600_000);
-		const upload = await this.uploadBytes(bytes, { filename: run.filename ?? 'input.bin', contentType: run.contentType });
+		// Held by its digest, taken before it is uploaded once (a Blob is read as it goes out, never held whole).
+		const sent = await heldInput(data);
+		const upload = await this.uploadBytes(data, { filename: run.filename ?? 'input.bin', contentType: run.contentType });
 		const key = submissionKey();
 		let job: BatchJob;
 		for (let pause = run.pollIntervalMs ?? 1_000; ; pause = Math.min(pause * 1.5, 10_000)) {
@@ -1608,7 +1662,8 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 		const events = eventLines(await this.downloadOutput(job, { artifact: 'events_jsonl' }), job.job_id);
 		if (events.length !== 1) throw new MilliframeError(`A document job answers with one event; job ${job.job_id}'s events.jsonl holds ${events.length}.`);
 		const [event] = events;
-		const { verification, problems } = await verifyCustody(job, { inputBytes: bytes, event });
+		const [inputOption, sentSha256] = custodyInput(sent);
+		const { verification, problems } = await verifyCustody(job, { ...inputOption, event }, sentSha256);
 		if (problems.length > 0) throw verificationError(`Job ${job.job_id}'s answer does not hold to its receipt.`, problems);
 		if (verification.checkedFiles.result !== true) {
 			throw new VerificationError(`Job ${job.job_id}'s receipt binds no result, so nothing vouches for its answer.`, {
@@ -1669,7 +1724,8 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 	 */
 	private async analyzeInParts(
 		path: string,
-		input: Uint8Array,
+		data: Uint8Array | Blob,
+		input: SentInput,
 		contentType: string,
 		extraHeaders: Record<string, string>,
 		request: SentRequest
@@ -1680,7 +1736,7 @@ export class MilliframeClient<R extends ClientRuntime = 'cloud'> {
 			accept: PARTS_ACCEPT,
 			extra: Object.keys(extraHeaders).length > 0 ? extraHeaders : undefined
 		});
-		const response = await this.requestRaw('POST', url, { body: toArrayBuffer(input), headers, retryable: false });
+		const response = await this.requestRaw('POST', url, { body: sendable(data).body, headers, retryable: false });
 		const body = new Uint8Array(await response.arrayBuffer());
 		let parts: FormPart[] | null;
 		try {

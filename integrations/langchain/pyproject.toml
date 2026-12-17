@@ -23,7 +23,7 @@ classifiers = [
 	"Topic :: Security",
 ]
 dependencies = [
-	"milliframe-guard>=0.1.0,<0.2",
+	"milliframe-guard>=0.1.1,<0.2",
 	"langchain-core>=1.0,<2",
 ]
 
@@ -40,4 +40,4 @@ Issues = "https://github.com/milliframe/sdks/issues"
 packages = ["src/langchain_milliframe"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["src", "README.md", "LICENSE", "pyproject.toml"]

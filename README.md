@@ -40,7 +40,7 @@ job = cloud.analyze(
     max_duration_sec=720,  # reserves 12 minutes while it runs, not the four-hour cap
     wait=True,
 )
-redacted_path = cloud.download_output(job, destination="redacted.mp4")  # receipt first, then the bytes
+redacted_path = cloud.download_output(job, destination="redacted.mp4")  # receipt first; named once its digest holds
 
 # 3. Switch in one line to a self-hosted --network=none container (its Unix socket: see below)
 local = Client.from_local_server(unix_socket="mf-sock/mf.sock")
@@ -64,6 +64,7 @@ npm install milliframe
 ```
 
 ```ts
+import { openAsBlob } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { MilliframeClient, status, verifyCustodyDigest, verifyWebhookHeaders } from 'milliframe';
 
@@ -73,16 +74,15 @@ console.log(state.status, state.open);
 
 // 2. Hosted Cloud batch job, on the minutes and scans your plan includes this month, then on unit packs
 const cloud = new MilliframeClient({ apiKey: process.env.MILLIFRAME_API_KEY });
-const videoBytes = await readFile('clip.mp4');
 const job = await cloud.analyze({
-	data: new Uint8Array(videoBytes),
+	data: await openAsBlob('clip.mp4'), // read from disk as it uploads, never held whole
 	filename: 'clip.mp4',
 	model: 'pii-video@2026.12',
 	output: 'both',
 	maxDurationSec: 720, // reserves 12 minutes while it runs, not the four-hour cap
 	wait: true
 });
-const redactedBytes = await cloud.downloadOutput(job); // receipt first, then the bytes
+await cloud.downloadOutput(job, { destination: 'redacted.mp4' }); // receipt first; named once its digest holds
 
 // 3. Switch in one line to a self-hosted --network=none container (its Unix socket: see below)
 const local = MilliframeClient.fromLocalServer(undefined, { unixSocket: 'mf-sock/mf.sock' });
@@ -121,7 +121,7 @@ Then `Client.from_local_server(unix_socket="mf-sock/mf.sock")` (Python) or `Mill
 - **Single or stacked models & CalVer pinning:** Pass `model="pii-video"` (or pin a release with `model="pii-video@2026.12"`) or stack the models your plan has open in one pass with `models=[...]`. A Cloud call names its packs, and none is chosen for you; a self-hosted server, the CLI and a browser pack run the packs they mount where a call names none.
 - **Checks on every runtime:** `audit_pdf` / `auditPdf`, `audit_office`, `redact_pdf`, `sanitize_payload` and `audit_weights` run one pack over one file and return the same `Analysis` everywhere. On the Cloud they upload once, submit under an idempotency key, wait, and fetch the job's events and file, each held to its receipt and to your request. Choose `output="media"|"json"|"both"` for a Cloud job. A self-hosted server answers with the event, and with the file a pack hands back under `payload=True`. It also takes `mode="enforce"|"shadow"` (the Cloud API has no shadow mode, and the client says so).
 - **Nothing dropped in silence:** an option the runtime would leave unread (a Cloud job's `webhook_url` or `wait` on your own server, a version pin where the server runs the pack it mounts, `output_dir` off the CLI) is refused with `ValidationError` before anything is sent.
-- **Long transfers and retries:** `timeout` (`timeoutMs`) is how long a request may wait for its answer, never the cap of a whole upload or download. An `idempotency_key` covers one request: with a local file every run uploads anew, so to make a retry safe upload once (`upload_file` / `uploadBytes`) and submit its `source_uri` with the key.
+- **Long transfers and retries:** `timeout` (`timeoutMs`) is how long a request may wait for its answer, never the cap of a whole upload or download. A file given by its path (Python) or as a `Blob` (`fs.openAsBlob` in Node.js 20+, a `File` in a page) goes out a piece at a time and is never held whole; its SHA-256 is taken in pieces too, and the custody receipt is held to it. With `destination`, `download_output` / `downloadOutput` writes an artifact the same way, into a file of its own that takes that name only once its digest holds: a download that fails or stops half way leaves nothing behind. An `idempotency_key` covers one request: with a local file every run uploads anew, so to make a retry safe upload once (`upload_file` / `uploadBytes`) and submit its `source_uri` with the key.
 - **Typed error hierarchy:** Dedicated subclasses (`AuthenticationError`, `PaymentRequiredError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `ValidationError`, `RateLimitError`, `ServiceUnavailableError`, `ApiError`, `JobTimeoutError`, `LocalRuntimeError`, `VerificationError`) all inheriting from `MilliframeError`. While the hosted API is not open, every call answers `ServiceUnavailableError` with `code` `not_open` at once, as `status()` says.
 - **Chain-of-custody & webhook verification:** Pure-stdlib Python and WebCrypto TypeScript helpers validate canonical SHA-256 custody digests (`verify_custody_digest` / `verifyCustodyDigest`) and `X-Milliframe-Signature` HMAC webhooks (`verify_webhook_signature` / `verifyWebhookSignature`). A receipt's signature takes the signer's public key and is checked by the runtime, not here.
 - **Plans and unit packs, never a charge per job:** a Cloud job runs on the minutes of media and scans your plan includes each month, then on unit packs, or in the free, watermarked Sandbox (`sandbox=True` / `sandbox: true` asks for it). Its answer states what pays for it (`funding`) and what it reserves while it runs (`reserved`: one scan, or the minutes of `max_duration_sec`, at most four hours). A job they cannot cover is refused with `PaymentRequiredError` (402), whose `unit`, `needed`, `plan_left` / `planLeft`, `packs_left` / `packsLeft` and `resets_on` / `resetsOn` say how far short it is.
@@ -149,7 +149,7 @@ Need self-hosted `--network=none` enterprise licensing, additional formats, or c
 
 ## Test and verify
 
-Every gate runs from the repository root, with no other checkout beside it: the Python and TypeScript tests, the integrations' tests with the network blocked, the licence rule (Apache-2.0, nothing GPL or AGPL installed), public hygiene, and a pinned gitleaks 8.30.1 scan of the history and the work tree:
+Every gate runs from the repository root, with no other checkout beside it: the Python and TypeScript tests, the integrations' tests with the network blocked, the licence rule (Apache-2.0, nothing GPL or AGPL installed), public hygiene, a pinned gitleaks 8.30.1 scan of the history and the work tree, and the seven packages built and held to what may ship (`make package-check`, below):
 
 ```sh
 make audit
@@ -172,6 +172,26 @@ npm pack --dry-run
 ```
 
 Tests run exclusively against local loopback servers and mock bindings and never call the live internet. `git config core.hooksPath .githooks` runs `make audit` before each push.
+
+## Publishing
+
+A release is published by hand, from a commit, with exactly the files this check built and held. Nothing here uploads anything:
+
+```sh
+make publish-check
+```
+
+It refuses a tree with anything uncommitted, then runs every gate of `make audit`. Among them `make package-check` builds the seven packages into `out/publish/` (listed with their SHA-256 in `SHA256SUMS`): the five Python ones with the hash-pinned build backend of `scripts/requirements-build.txt`, the two npm ones from their own build. Each is held to its version (the Python and npm cores are one release, and a package another depends on is asked for as the release this tree builds), to its files (each the tree's own or its builder's metadata: no tests, no fixtures, nothing git ignores), to its licence and metadata, and to gitleaks, and is installed from `out/publish/` alone and imported. It ends with the commands that publish those files, in the order dependents need, as for this release:
+
+```sh
+uv publish out/publish/pypi/milliframe-0.3.0*
+npm publish out/publish/npm/milliframe-0.3.0.tgz
+uv publish out/publish/pypi/milliframe_guard-0.1.1*
+uv publish out/publish/pypi/milliframe_mcp-0.1.0* out/publish/pypi/langchain_milliframe-0.1.0* out/publish/pypi/llama_index_postprocessor_milliframe-0.1.0*
+npm publish out/publish/npm/milliframe-ai-sdk-0.1.0.tgz
+```
+
+`uv publish` reads a PyPI token from `UV_PUBLISH_TOKEN`, and `npm publish` uses your `npm login`. A registry refuses a version it already has, so a package published again needs a new version, in its manifest, its lock and its own constant alike (the check holds them together). `integrations/mcp/server.json` is the MCP Registry's entry for `milliframe-mcp`, published with the registry's `mcp-publisher` once the package is on PyPI.
 
 ## License
 

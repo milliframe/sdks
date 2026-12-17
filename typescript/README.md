@@ -45,14 +45,14 @@ const weights = await client.auditWeights(await readFile('model.pkl'), { filenam
 ### Hosted Cloud API (presigned upload + batch job)
 
 ```ts
-import { readFile } from 'node:fs/promises';
+import { openAsBlob } from 'node:fs';
 import { MilliframeClient } from 'milliframe';
 
 const client = new MilliframeClient({ apiKey: process.env.MILLIFRAME_API_KEY });
 
 // Nothing is charged per job: it runs on the minutes and scans your plan includes this month, then on unit packs
 const job = await client.analyze({
-	data: await readFile('clip.mp4'),
+	data: await openAsBlob('clip.mp4'), // read from disk as it uploads, never held whole (Node.js 20+)
 	filename: 'clip.mp4',
 	model: 'pii-video@2026.12',
 	output: 'both',
@@ -61,14 +61,14 @@ const job = await client.analyze({
 	wait: true
 });
 
-// The job's receipt is verified before the download, and the bytes against it before they are returned
-const redactedBytes = await client.downloadOutput(job);
+// The job's receipt is verified before the download, and the file against it before it takes its name
+await client.downloadOutput(job, { destination: 'redacted.mp4' });
 const receipt = await client.getReceipt(job.job_id);
 ```
 
-You can also call `createUpload()`, `uploadBytes()`, `createJob()`, `getJob()`, `listJobs()`, and `waitForJob()` directly. A job draws on minutes of media (video, audio) or scans (an image, a document, a 3D asset): first those your plan includes this month, then your unit packs. With neither, or with `sandbox: true`, it runs in the free, watermarked Sandbox. `createJob()` answers with what pays for the job (`job.funding`: `'plan'`, `'pack'` or `'sandbox'`) and what it reserves while it runs (`job.reserved`): one scan, or the minutes of `maxDurationSec`, four hours when you state none. A job they cannot cover throws `PaymentRequiredError` before it runs, and says how far short it is. The client says before sending when `maxDurationSec` passes the four-hour media cap (14400 s) or `outputTtlSec` is outside 3600 to 78000 s.
+You can also call `createUpload()`, `uploadBytes()`, `createJob()`, `getJob()`, `listJobs()`, and `waitForJob()` directly. A `Blob` (a file `openAsBlob` opened, or a `File` in a page) goes out a piece at a time wherever data is taken, and is never held whole; a check of one holds its custody receipt to the SHA-256 taken of it, in pieces in Node.js. A job draws on minutes of media (video, audio) or scans (an image, a document, a 3D asset): first those your plan includes this month, then your unit packs. With neither, or with `sandbox: true`, it runs in the free, watermarked Sandbox. `createJob()` answers with what pays for the job (`job.funding`: `'plan'`, `'pack'` or `'sandbox'`) and what it reserves while it runs (`job.reserved`): one scan, or the minutes of `maxDurationSec`, four hours when you state none. A job they cannot cover throws `PaymentRequiredError` before it runs, and says how far short it is. The client says before sending when `maxDurationSec` passes the four-hour media cap (14400 s) or `outputTtlSec` is outside 3600 to 78000 s.
 
-`downloadOutput(job, { artifact })` verifies the job's custody receipt before it sends any request: its digest, its key family, the request it binds, the Cloud's signature boundary, and that a failed job names no file. The artifact must have a digest of its own in `custody.outputs_sha256`, and never the input's own digest. The bytes are then checked against that digest before they are returned. Any of these throws `VerificationError`; `verifyDigest: false` skips only the last comparison. A bare URL carries no receipt and comes back as it is.
+`downloadOutput(job, { artifact })` verifies the job's custody receipt before it sends any request: its digest, its key family, the request it binds, the Cloud's signature boundary, and that a failed job names no file. The artifact must have a digest of its own in `custody.outputs_sha256`, and never the input's own digest. The bytes are then checked against that digest before they are returned. Any of these throws `VerificationError`; `verifyDigest: false` skips only the last comparison. A bare URL carries no receipt and comes back as it is. With `{ destination }` (Node.js) the artifact is never held in memory: it is written a piece at a time, each hashed as it comes, into a file of its own beside `destination`, which takes that name only once its digest holds. A download that fails or stops half way leaves nothing behind, and a file already there is left as it was.
 
 ### Self-hosted `--network=none` container
 

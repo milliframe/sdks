@@ -591,7 +591,8 @@ class CustodyTest(_Each, unittest.TestCase):
         """The SDK's checks hold every answer before they return, and the guard holds nothing again. From your own server
         or the CLI the answer is held once, with the input and the file handed back. On the Cloud, download_output holds
         the receipt and events.jsonl and the check the file it fetched; its one call of its own holds what is left (the
-        input sent, the event) and hashes no output again. Every tampered digest is refused all the same (below)."""
+        input sent, the event) and hashes no output again. The input is held by the digest taken of it as it was sent,
+        never hashed a second time. Every tampered digest is refused all the same (below)."""
         import milliframe._custody as sdk_custody
         import milliframe.client as sdk_client
 
@@ -610,7 +611,7 @@ class CustodyTest(_Each, unittest.TestCase):
             self.assertEqual(list(result.custody.checked), ["receipt"] + sorted({"input", "request", "result", "redacted_pdf"} | ({"events_jsonl"} if mode == "cloud" else set())), mode)
             # The Cloud: the receipt alone before the download, then the input and the event; elsewhere one call holds the
             # event with the input and the file handed back.
-            self.assertEqual(calls, [[], ["event", "input_bytes"]] if mode == "cloud" else [["input_bytes", "outputs"]], mode)
+            self.assertEqual(calls, [[], ["event", "input_sha256"]] if mode == "cloud" else [["input_sha256", "outputs"]], mode)
 
     def test_an_answer_whose_record_does_not_hold_is_refused(self) -> None:
         tampers = {

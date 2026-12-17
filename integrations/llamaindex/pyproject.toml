@@ -23,7 +23,7 @@ classifiers = [
 	"Topic :: Security",
 ]
 dependencies = [
-	"milliframe-guard>=0.1.0,<0.2",
+	"milliframe-guard>=0.1.1,<0.2",
 	"llama-index-core>=0.14,<0.15",
 ]
 
@@ -45,4 +45,4 @@ MilliframeIngestionGuard = "milliframe"
 packages = ["llama_index"]
 
 [tool.hatch.build.targets.sdist]
-include = ["llama_index", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["llama_index", "README.md", "LICENSE", "pyproject.toml"]

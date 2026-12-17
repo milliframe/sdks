@@ -146,3 +146,27 @@ test('the Cloud answers not_open with a typed error at once, never retried', asy
 	assert.equal(asked, 1);
 	assert.ok(Date.now() - started < 4_000);
 });
+
+test('a Blob sent over the socket stops at a server that answers before reading it, and the call settles', { timeout: 20_000 }, async (t) => {
+	const folder = mkdtempSync(join(tmpdir(), 'mfs'));
+	const path = join(folder, 'mf.sock');
+	let received = 0;
+	const server = createServer((request, response) => {
+		request.once('data', (chunk) => {
+			received += chunk.length;
+			// A server that turns the body away after its first piece: it answers, and drops the connection.
+			response.writeHead(413, { 'content-type': 'application/json', connection: 'close' });
+			response.end(JSON.stringify({ error: { code: 'payload_too_large', message: 'the document is larger than this server reads' } }));
+			request.socket.destroy();
+		});
+	});
+	await new Promise((resolve) => server.listen(path, resolve));
+	t.after(() => {
+		server.close();
+		rmSync(folder, { recursive: true, force: true });
+	});
+	const client = MilliframeClient.fromLocalServer(undefined, { unixSocket: path, maxRetries: 0 });
+	const large = new Blob([new Uint8Array(8 * 1024 * 1024).fill(7)]);
+	await assert.rejects(client.analyze({ data: large, filename: 'big.pdf', model: 'doc-forensics' }), (error) => error instanceof MilliframeError);
+	assert.ok(received > 0 && received < large.size, `${received} of ${large.size} bytes reached the server`);
+});

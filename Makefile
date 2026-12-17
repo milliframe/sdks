@@ -1,9 +1,9 @@
 # Milliframe SDKs. `make audit` runs every gate of this repository on its own: no other checkout is read, and it never
 # reaches a network beyond the pinned package registries its first installation fetches from. `make conformance`
 # holds both SDKs to Milliframe's contracts and to the Cloud API's OpenAPI document where those are mounted, and copies
-# nothing of theirs here.
-.PHONY: audit check python-test ts-deps ts-build ts-test integrations-venv integrations-test integrations-lock \
-	license-check public-check readme-check root-check secrets conformance
+# nothing of theirs here. `make publish-check` checks a release of the seven packages, and uploads nothing.
+.PHONY: audit check python-test ts-deps ts-build ts-test ai-sdk-deps ai-sdk-build integrations-venv integrations-test \
+	integrations-lock license-check public-check readme-check root-check secrets package-check publish-check build-lock conformance
 
 PYTHON ?= python3
 UV ?= uv
@@ -30,7 +30,7 @@ GITLEAKS_SHA256 ?= $(if $(filter Darwin_arm64,$(GITLEAKS_PLATFORM)),$(GITLEAKS_S
 GITLEAKS_TOML_SHA256 := 27630a96d6c55755cc37620f3933d5cab94b1eb78a726a32e11212972525d76e
 GITLEAKS_ARCHIVE_DEPTH := 4
 
-audit: python-test ts-test integrations-test license-check public-check readme-check root-check secrets
+audit: python-test ts-test integrations-test license-check public-check readme-check root-check secrets package-check
 	@echo "audit ok: every standalone gate of this repository holds"
 
 # Kept for callers of before: the same gates.
@@ -59,15 +59,24 @@ $(INTEGRATIONS_VENV)/.installed: integrations/requirements-test.txt
 	VIRTUAL_ENV=$(CURDIR)/$(INTEGRATIONS_VENV) $(UV) pip install -q --require-hashes -r integrations/requirements-test.txt
 	@touch $@
 
-integrations-test: integrations-venv ts-build
+ai-sdk-deps: $(AI_SDK)/node_modules/.installed
+
+# milliframe is the AI SDK package's peer: --legacy-peer-deps installs none (its lock holds none), as no unpublished
+# release can be fetched.
+$(AI_SDK)/node_modules/.installed: $(AI_SDK)/package-lock.json
+	cd $(AI_SDK) && $(NPM) ci --legacy-peer-deps --no-audit --no-fund --silent
+	@touch $@
+
+# The AI SDK package is built and run against this tree's milliframe, the release it goes out with, put in place here.
+ai-sdk-build: ts-build ai-sdk-deps
+	rm -rf $(AI_SDK_CORE) && mkdir -p $(AI_SDK_CORE) && cp -R typescript/package.json typescript/dist $(AI_SDK_CORE)/
+	cd $(AI_SDK) && $(NPM) run --silent build
+
+integrations-test: integrations-venv ai-sdk-build
 	@for package in guard mcp langchain llamaindex; do \
 		echo "integrations/$$package"; \
 		( cd integrations/$$package && $(OFFLINE) PYTHONPATH=$(INTEGRATIONS_PATH) $(INTEGRATIONS_PYTHON) -W error::ResourceWarning -m unittest discover -s tests ) || exit 1; \
 	done
-	@# milliframe is the AI SDK package's peer: --legacy-peer-deps installs none (its lock holds none), as no unpublished release can be fetched.
-	cd $(AI_SDK) && $(NPM) ci --legacy-peer-deps --no-audit --no-fund --silent
-	@# The AI SDK package runs against this tree's milliframe, the release it goes out with, put in place here.
-	rm -rf $(AI_SDK_CORE) && mkdir -p $(AI_SDK_CORE) && cp -R typescript/package.json typescript/dist $(AI_SDK_CORE)/
 	cd $(AI_SDK) && $(OFFLINE) MILLIFRAME_TEST_PYTHON=$(INTEGRATIONS_PYTHON) $(NPM) test
 
 integrations-lock:
@@ -177,6 +186,27 @@ secrets:
 	if [ -s "$$tmp/present" ]; then tar --null -T "$$tmp/present" -cf - | tar -xf - -C "$$tmp/files"; fi; \
 	"$$bin" dir --config .gitleaks.toml --ignore-gitleaks-allow --max-archive-depth $(GITLEAKS_ARCHIVE_DEPTH) "$$tmp/files" --redact --no-banner --exit-code 1; \
 	echo "secrets ok: gitleaks $(GITLEAKS_VERSION) found no leak in $$history or in the committable work tree"
+
+# The seven packages built from this tree into out/publish/ (scripts/publish_check.py): the five Python ones with the
+# hash-pinned build backend of scripts/requirements-build.txt, the two npm ones from their own build. Each is opened and
+# held to its version (the cores one release, each package of this tree another depends on asked for as the release this
+# tree builds), to its files (each the tree's own, byte for byte, or its builder's metadata: no tests, no fixtures,
+# nothing git ignores, every module present), to its metadata (Apache-2.0, the repository's LICENSE, the dependencies
+# its manifest states, nothing run on install), and to the pinned gitleaks. Nothing is uploaded.
+package-check: ts-build ai-sdk-build integrations-venv
+	@$(INTEGRATIONS_PYTHON) scripts/publish_check.py --uv "$(UV)" --npm "$(NPM)" --gitleaks "$(GITLEAKS)" \
+		--gitleaks-version $(GITLEAKS_VERSION) --gitleaks-sha256 "$(GITLEAKS_SHA256)" --gitleaks-config-sha256 $(GITLEAKS_TOML_SHA256)
+
+# A release, checked here and published by hand (README.md, "Publishing"): a tree with nothing uncommitted, every gate
+# of `make audit` with the seven packages built and held among them, the tree still unchanged after them, and then the
+# commands that publish exactly the files out/publish/ holds, in order. Nothing is uploaded.
+publish-check:
+	@test -z "$$(git status --porcelain)" || { echo "FAIL: publish-check: the tree has changes git would commit; a release is built from a commit:"; git status --short; exit 1; }
+	@$(MAKE) --no-print-directory audit
+	@$(INTEGRATIONS_PYTHON) scripts/publish_check.py --commands
+
+build-lock:
+	cd scripts && $(UV) pip compile requirements-build.in --universal --generate-hashes --python-version 3.13 -o requirements-build.txt
 
 # Both SDKs against the contracts (MILLIFRAME_META_DIR) and against the Cloud API's own OpenAPI document
 # (MILLIFRAME_API_DIR, its openapi.gen.json), each where it is mounted: read there, never copied here. It runs in the

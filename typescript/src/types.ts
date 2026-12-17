@@ -468,6 +468,16 @@ export interface DownloadOutputOptions {
 	verifyDigest?: boolean;
 }
 
+/** `downloadOutput` writing the artifact to a file (Node.js), which it then answers with the path of. */
+export interface DownloadToFileOptions extends DownloadOutputOptions {
+	/**
+	 * The file to write the artifact to. It is written a piece at a time, each hashed as it comes, into a file of its own
+	 * beside `destination`, and takes that name (replacing what was there) only once it is whole and its digest holds: a
+	 * download that fails its digest or stops half way leaves nothing behind. Folders it names are made.
+	 */
+	destination: string;
+}
+
 export interface AnalyzeOptions extends CreateJobOptions {
 	mode?: AnalysisMode;
 	sessionId?: string;

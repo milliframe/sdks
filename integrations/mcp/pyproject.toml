@@ -23,7 +23,7 @@ classifiers = [
 	"Programming Language :: Python :: 3.13",
 	"Topic :: Security",
 ]
-dependencies = ["milliframe-guard>=0.1.0,<0.2"]
+dependencies = ["milliframe-guard>=0.1.1,<0.2"]
 
 [project.scripts]
 milliframe-mcp = "milliframe_mcp:main"
@@ -38,4 +38,4 @@ Issues = "https://github.com/milliframe/sdks/issues"
 packages = ["src/milliframe_mcp"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml", "server.json"]
+include = ["src", "README.md", "LICENSE", "pyproject.toml", "server.json"]

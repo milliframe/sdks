@@ -1,0 +1,4 @@
+# The build backend every package's pyproject.toml names (hatchling>=1.27), pinned with hashes: `make publish-check`
+# builds each sdist and wheel with exactly this, never with whatever is newest. Compiled into requirements-build.txt by
+# `make build-lock`.
+hatchling>=1.27

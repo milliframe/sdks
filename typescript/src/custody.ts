@@ -6,7 +6,7 @@
 import { MilliframeError, VerificationError } from './errors.js';
 import { type Problem, ProblemCode, codesOf, semanticProblems } from './semantics.js';
 import type { AnalysisMode, Analysis, InferenceEvent, OutputMode, Payload } from './types.js';
-import { computeParamsSha256, verifyCustody } from './verification.js';
+import { computeParamsSha256, sha256Bytes, verifyCustody } from './verification.js';
 
 /** A payload as a server handed it back, before it is held to the event. */
 export interface HandedBack {
@@ -112,6 +112,9 @@ export function verificationError(message: string, problems: readonly Problem[])
 	return new VerificationError(message, { problems: problems.map((problem) => problem.message), codes: codesOf(problems) });
 }
 
+/** The input a call sent: its bytes, or the digest and length taken of it as it was sent (a file never held whole). */
+export type SentInput = Uint8Array | { readonly sha256: string; readonly size: number };
+
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
 	if (left.byteLength !== right.byteLength) return false;
 	for (let index = 0; index < left.byteLength; index += 1) if (left[index] !== right[index]) return false;
@@ -121,8 +124,8 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
 /**
  * The event and the payload `source` handed back, held to the event's own custody record and to what it says. The event
  * must not contradict itself (`semantics`: `ok` and its verdict, a refusal that hands nothing on, no input bound as its
- * own output). Its record must bind the event's result and the input that was sent, and its digest must be the one of
- * what it binds. A payload must be the one the record binds, by name and by SHA-256; a record that binds a payload nobody
+ * own output). Its record must bind the event's result and the input that was sent (its bytes, or the digest taken of
+ * it as it was sent), and its digest must be the one of what it binds. A payload must be the one the record binds, by name and by SHA-256; a record that binds a payload nobody
  * handed back (when one was asked for), or two, is refused. Where `request` is given, the record must bind it as well
  * (`params_sha256`, with `output`). An answer to a call that asked for no payload (`payloadAsked: false`) may carry no
  * record at all; it is then held to what it says alone. Throws `VerificationError` with every reason and its code;
@@ -131,7 +134,7 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
 export async function heldToCustody(
 	eventValue: unknown,
 	handed: HandedBack | null,
-	input: Uint8Array,
+	input: SentInput,
 	source: string,
 	request: SentRequest | null,
 	output: OutputMode,
@@ -181,13 +184,23 @@ export async function heldToCustody(
 		name = handed.name;
 	}
 	// A transformed answer never hands its input back as the output; a clean pass-through (an ok verdict) may.
-	if (handed !== null && event.fused_verdict !== 'ok' && sameBytes(handed.bytes, input)) {
+	if (
+		handed !== null &&
+		event.fused_verdict !== 'ok' &&
+		(input instanceof Uint8Array
+			? sameBytes(handed.bytes, input)
+			: handed.bytes.byteLength === input.size && (await sha256Bytes(handed.bytes)) === input.sha256)
+	) {
 		problems.push({ code: ProblemCode.INPUT_AS_OUTPUT, message: `The payload ${source} handed back is the input itself, byte for byte.` });
 	}
-	const { verification: check, problems: found } = await verifyCustody(event, {
-		inputBytes: input,
-		...(handed !== null && name !== null ? { outputs: { [name]: handed.bytes } } : {})
-	});
+	const { verification: check, problems: found } = await verifyCustody(
+		event,
+		{
+			...(input instanceof Uint8Array ? { inputBytes: input } : {}),
+			...(handed !== null && name !== null ? { outputs: { [name]: handed.bytes } } : {})
+		},
+		input instanceof Uint8Array ? undefined : input.sha256
+	);
 	problems.push(...found);
 	const held: Record<string, ProblemCode> = { input: ProblemCode.INPUT_MISMATCH, result: ProblemCode.RESULT_UNBOUND };
 	if (name !== null) held[`output:${name}`] = ProblemCode.OUTPUT_UNBOUND;

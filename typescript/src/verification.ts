@@ -61,6 +61,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Bytes as `fetch` and WebCrypto take them, without a copy: a view of an `ArrayBuffer` is passed as the view it is (its
+ * own offset and length, never the whole buffer under it). Only a view of shared memory, which neither takes, is copied.
+ */
+export function bufferSource(data: Uint8Array | ArrayBuffer): ArrayBuffer | Uint8Array<ArrayBuffer> {
+	if (data instanceof ArrayBuffer) return data;
+	return data.buffer instanceof ArrayBuffer ? (data as Uint8Array<ArrayBuffer>) : toArrayBuffer(data);
+}
+
 /** Copy or slice bytes into a standalone `ArrayBuffer` (safe across strict BufferSource checks). */
 export function toArrayBuffer(data: Uint8Array | ArrayBuffer): ArrayBuffer {
 	if (data instanceof ArrayBuffer) return data;
@@ -218,7 +227,7 @@ function timingSafeEqualAscii(left: string, right: string): boolean {
 
 /** Compute `sha256:<64-hex>` using WebCrypto `SubtleCrypto`. */
 export async function sha256Bytes(data: Uint8Array | ArrayBuffer): Promise<string> {
-	const digest = await globalThis.crypto.subtle.digest('SHA-256', toArrayBuffer(data));
+	const digest = await globalThis.crypto.subtle.digest('SHA-256', bufferSource(data));
 	return `sha256:${bytesToHex(new Uint8Array(digest))}`;
 }
 
@@ -435,10 +444,14 @@ export async function verifyCustodyDigest(
 	return (await verifyCustody(receiptOrDoc, options)).verification;
 }
 
-/** `verifyCustodyDigest`, with every problem beside its code (what the client throws from). */
+/**
+ * `verifyCustodyDigest`, with every problem beside its code (what the client throws from). The client may give the input
+ * as `sentSha256`, the digest it took of the input as it sent it (a file never held whole), in place of its bytes.
+ */
 export async function verifyCustody(
 	receiptOrDoc: CustodyDocument | string | Uint8Array | ArrayBuffer,
-	options: VerifyCustodyOptions = {}
+	options: VerifyCustodyOptions = {},
+	sentSha256?: string
 ): Promise<{ verification: CustodyVerification; problems: Problem[] }> {
 	const finish = (problems: Problem[], computedDigest: string | null, expectedDigest: string | null, checkedFiles: Record<string, boolean>) => ({
 		verification: {
@@ -639,8 +652,10 @@ export async function verifyCustody(
 		checkedFiles.request = held;
 	}
 
-	if (options.inputBytes !== undefined) {
-		const actual = await sha256Bytes(options.inputBytes);
+	if (options.inputBytes !== undefined && sentSha256 !== undefined) {
+		problems.push({ code: ProblemCode.INPUT_MISMATCH, message: 'Provide either the input or its digest, not both.' });
+	} else if (options.inputBytes !== undefined || sentSha256 !== undefined) {
+		const actual = sentSha256 ?? (await sha256Bytes(options.inputBytes as Uint8Array | ArrayBuffer));
 		const matched = typeof receipt.input_sha256 === 'string' && timingSafeEqualAscii(actual, receipt.input_sha256);
 		checkedFiles.input = matched;
 		if (!matched) {

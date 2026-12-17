@@ -1,6 +1,6 @@
 // Compile-time checks (test/types.test.mjs runs tsc over this file): the client's runtime decides what analyze()
 // is typed as, with no cast, so the README's blocks compile under `strict` as written.
-import { JobFailedError, MilliframeClient, PaymentRequiredError, type AgentPayloadCdrOptions, type Analysis, type AnalyzeOptions, type BatchJob, type DocForensicsOptions, type DocRedactOptions, type Funding, type InferenceEvent, type ModelOptionsMap, type Reserved, type Unit } from '../../dist/index.js';
+import { JobFailedError, MilliframeClient, PaymentRequiredError, type AgentPayloadCdrOptions, type Analysis, type AnalyzeOptions, type BatchJob, type DocForensicsOptions, type DocRedactOptions, type DownloadOutputOptions, type DownloadToFileOptions, type Funding, type InferenceEvent, type ModelOptionsMap, type Reserved, type Unit } from '../../dist/index.js';
 import { BrowserPackWorker, WasmRuntime, servePackWorker, type PackWorkerPort, type ToolPin, type WeightAudit } from '../../dist/browser/index.js';
 
 export async function cloudJob(): Promise<BatchJob> {
@@ -11,6 +11,26 @@ export async function cloudJob(): Promise<BatchJob> {
 	void bytes;
 	void jobId;
 	return job;
+}
+
+export async function downloadsToBytesOrToAFile(job: BatchJob): Promise<void> {
+	const cloud = new MilliframeClient({ apiKey: 'mf_key' });
+	// Options typed as those of before still give the bytes: a file is asked for by its own options type.
+	const options: DownloadOutputOptions = { artifact: 'redacted_pdf' };
+	const bytes: Uint8Array = await cloud.downloadOutput(job, options);
+	const toFile: DownloadToFileOptions = { artifact: 'redacted_pdf', destination: 'out/redacted.pdf' };
+	const written: string = await cloud.downloadOutput(job, toFile);
+	const inline: string = await cloud.downloadOutput(job, { destination: 'out/clip.mp4' });
+	// A Blob (a File, or fs.openAsBlob in Node.js) is sent as it is read, wherever data is taken.
+	const blob = new Blob([new Uint8Array([1])]);
+	await cloud.uploadBytes(blob, { filename: 'clip.mp4' });
+	await cloud.auditWeights(blob, { filename: 'model.safetensors' });
+	// @ts-expect-error a file written answers with its path, never its bytes
+	const wrong: Uint8Array = await cloud.downloadOutput(job, { destination: 'out/clip.mp4' });
+	void bytes;
+	void written;
+	void inline;
+	void wrong;
 }
 
 export async function selfHostedEvent(): Promise<InferenceEvent> {

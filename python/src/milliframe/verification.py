@@ -319,8 +319,10 @@ def _verify_custody(
     outputs: Mapping[str, bytes | str | Path] | None = None,
     packs: Mapping[str, bytes | str | Path] | None = None,
     event: InferenceEvent | Mapping[str, Any] | None = None,
+    input_sha256: str | None = None,
 ) -> tuple[CustodyVerification, list[Problem]]:
-    """:func:`verify_custody_digest`, with every problem beside its code (what the client raises from)."""
+    """:func:`verify_custody_digest`, with every problem beside its code (what the client raises from). The client may
+    give the input as ``input_sha256``, the digest it took of the input as it sent it, in place of its bytes or file."""
     receipt, event_dict = _extract_receipt_and_event(receipt_or_doc, event)
     if receipt is None:
         missing = Problem(semantics.RECEIPT_MISSING, "Document does not contain a custody receipt.")
@@ -460,10 +462,10 @@ def _verify_custody(
                 )
         checked_files["request"] = held
 
-    if input_file is not None and input_bytes is not None:
+    if sum(given is not None for given in (input_file, input_bytes, input_sha256)) > 1:
         problems.append(Problem(semantics.INPUT_MISMATCH, "Provide either input_file or input_bytes, not both."))
-    elif input_file is not None or input_bytes is not None:
-        actual = _hash_bytes_or_path(input_bytes if input_bytes is not None else input_file)  # type: ignore[arg-type]
+    elif input_file is not None or input_bytes is not None or input_sha256 is not None:
+        actual = input_sha256 if input_sha256 is not None else _hash_bytes_or_path(input_bytes if input_bytes is not None else input_file)  # type: ignore[arg-type]
         matched = isinstance(receipt.get("input_sha256"), str) and hmac.compare_digest(actual, receipt["input_sha256"])
         checked_files["input"] = matched
         if not matched:
